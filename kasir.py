@@ -413,10 +413,42 @@ class DB:
                 "dibayar": int(dibayar), "kembalian": kembalian,
                 "toko": toko, **t}
 
-    def riwayat(self, limit=50):
+    @staticmethod
+    def _validasi_rentang(dari, sampai):
+        """Tanggal ISO YYYY-MM-DD; dari<=sampai. Return (dari, sampai)."""
+        try:
+            d = date.fromisoformat(str(dari))
+            s = date.fromisoformat(str(sampai))
+        except (TypeError, ValueError):
+            raise ValueError("Tanggal harus format YYYY-MM-DD")
+        if d > s:
+            raise ValueError("Tanggal mulai tidak boleh setelah tanggal akhir")
+        return d.isoformat(), s.isoformat()
+
+    def riwayat(self, limit=200, dari=None, sampai=None, q=""):
+        """Semua transaksi tersimpan selamanya sampai dihapus manual.
+
+        Tanpa filter: transaksi terbaru (limit). Filter opsional rentang
+        tanggal (dari..sampai, inklusif) dan pencarian q (nama produk,
+        metode, atau nomor transaksi).
+        """
+        where, args = [], []
+        if dari or sampai:
+            dari, sampai = self._validasi_rentang(
+                dari or sampai, sampai or dari)
+            where.append("date(t.waktu) BETWEEN ? AND ?")
+            args += [dari, sampai]
+        if q:
+            where.append("(t.metode LIKE ? OR CAST(t.id AS TEXT)=? OR EXISTS"
+                         " (SELECT 1 FROM transaksi_item ti"
+                         "  WHERE ti.transaksi_id=t.id AND ti.nama LIKE ?))")
+            args += [f"%{q}%", str(q).lstrip("#"), f"%{q}%"]
+        sql = "SELECT t.* FROM transaksi t"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY t.waktu DESC, t.id DESC LIMIT ?"
         with self._conn() as c:
-            rows = c.execute("SELECT * FROM transaksi ORDER BY id DESC LIMIT ?",
-                             (int(limit),)).fetchall()
+            rows = c.execute(sql, (*args, int(limit))).fetchall()
             out = []
             for r in rows:
                 d = dict(r)
@@ -426,25 +458,104 @@ class DB:
                 out.append(d)
         return out
 
-    def laporan_harian(self, tanggal=None):
-        tanggal = tanggal or date.today().isoformat()
+    def laporan(self, dari=None, sampai=None):
+        """Laporan rentang tanggal (inklusif). Bawaan: hari ini saja."""
+        hari_ini = date.today().isoformat()
+        dari, sampai = self._validasi_rentang(dari or hari_ini,
+                                               sampai or dari or hari_ini)
         with self._conn() as c:
             agg = c.execute(
                 "SELECT COUNT(*) n, COALESCE(SUM(total),0) omzet FROM transaksi"
-                " WHERE date(waktu)=?", (tanggal,)).fetchone()
+                " WHERE date(waktu) BETWEEN ? AND ?",
+                (dari, sampai)).fetchone()
+            item = c.execute(
+                "SELECT COALESCE(SUM(ti.qty),0) q FROM transaksi_item ti"
+                " JOIN transaksi t ON t.id=ti.transaksi_id"
+                " WHERE date(t.waktu) BETWEEN ? AND ?",
+                (dari, sampai)).fetchone()["q"]
             per_metode = {r["metode"]: r["s"] for r in c.execute(
-                "SELECT metode, SUM(total) s FROM transaksi WHERE date(waktu)=?"
-                " GROUP BY metode", (tanggal,)).fetchall()}
+                "SELECT metode, SUM(total) s FROM transaksi"
+                " WHERE date(waktu) BETWEEN ? AND ? GROUP BY metode",
+                (dari, sampai)).fetchall()}
+            per_metode_detail = [dict(r) for r in c.execute(
+                "SELECT metode, COUNT(*) transaksi, SUM(total) total"
+                " FROM transaksi WHERE date(waktu) BETWEEN ? AND ?"
+                " GROUP BY metode ORDER BY total DESC",
+                (dari, sampai)).fetchall()]
             terlaris = [dict(r) for r in c.execute(
                 "SELECT ti.nama, SUM(ti.qty) qty, SUM(ti.qty*ti.harga) nilai"
                 " FROM transaksi_item ti JOIN transaksi t ON t.id=ti.transaksi_id"
-                " WHERE date(t.waktu)=? GROUP BY ti.nama ORDER BY qty DESC LIMIT 5",
-                (tanggal,)).fetchall()]
+                " WHERE date(t.waktu) BETWEEN ? AND ?"
+                " GROUP BY ti.nama ORDER BY qty DESC, nilai DESC LIMIT 5",
+                (dari, sampai)).fetchall()]
+            per_hari = [dict(r) for r in c.execute(
+                "SELECT date(waktu) tanggal, COUNT(*) transaksi,"
+                " SUM(total) omzet FROM transaksi"
+                " WHERE date(waktu) BETWEEN ? AND ?"
+                " GROUP BY date(waktu) ORDER BY tanggal",
+                (dari, sampai)).fetchall()]
             menipis = [dict(r) for r in c.execute(
                 "SELECT nama,stok,stok_min FROM produk WHERE stok<=stok_min"
                 " ORDER BY stok").fetchall()]
-        return {"tanggal": tanggal, "transaksi": agg["n"], "omzet": agg["omzet"],
-                "per_metode": per_metode, "terlaris": terlaris, "stok_menipis": menipis}
+        n, omzet = agg["n"], agg["omzet"]
+        return {"dari": dari, "sampai": sampai,
+                "tanggal": dari if dari == sampai else f"{dari} s.d. {sampai}",
+                "transaksi": n, "omzet": omzet, "item_terjual": item,
+                "rata_rata": round(omzet / n) if n else 0,
+                "per_metode": per_metode,
+                "per_metode_detail": per_metode_detail,
+                "terlaris": terlaris, "per_hari": per_hari,
+                "stok_menipis": menipis}
+
+    def laporan_harian(self, tanggal=None):
+        tanggal = tanggal or date.today().isoformat()
+        return self.laporan(tanggal, tanggal)
+
+    def _hapus_transaksi_ids(self, c, ids, kembalikan_stok):
+        for tid in ids:
+            if kembalikan_stok:
+                for it in c.execute(
+                        "SELECT produk_id,qty FROM transaksi_item"
+                        " WHERE transaksi_id=? AND produk_id IS NOT NULL",
+                        (tid,)).fetchall():
+                    c.execute("UPDATE produk SET stok=stok+? WHERE id=?",
+                              (it["qty"], it["produk_id"]))
+            c.execute("DELETE FROM transaksi_item WHERE transaksi_id=?", (tid,))
+            c.execute("DELETE FROM transaksi WHERE id=?", (tid,))
+        return len(ids)
+
+    def transaksi_hapus(self, tid, kembalikan_stok=True):
+        """Hapus satu transaksi (koreksi salah input): stok dikembalikan
+        secara bawaan supaya stok kembali seperti sebelum transaksi."""
+        with self.lock, self._conn() as c:
+            ada = c.execute("SELECT id FROM transaksi WHERE id=?",
+                            (int(tid),)).fetchone()
+            if ada is None:
+                raise ValueError("Transaksi tidak ditemukan")
+            self._hapus_transaksi_ids(c, [int(tid)], kembalikan_stok)
+        return {"dihapus": 1, "stok_dikembalikan": bool(kembalikan_stok)}
+
+    def riwayat_hapus_rentang(self, dari, sampai, kembalikan_stok=False):
+        """Hapus riwayat dalam rentang tanggal. Bawaan stok TIDAK
+        dikembalikan (riwayat lama yang dibersihkan bukan penjualan batal);
+        produk & pengaturan tidak tersentuh."""
+        dari, sampai = self._validasi_rentang(dari, sampai)
+        with self.lock, self._conn() as c:
+            ids = [r["id"] for r in c.execute(
+                "SELECT id FROM transaksi WHERE date(waktu) BETWEEN ? AND ?",
+                (dari, sampai)).fetchall()]
+            n = self._hapus_transaksi_ids(c, ids, kembalikan_stok)
+        return {"dihapus": n, "dari": dari, "sampai": sampai,
+                "stok_dikembalikan": bool(kembalikan_stok)}
+
+    def riwayat_bersihkan_semua(self, kembalikan_stok=False):
+        """Hapus SELURUH riwayat transaksi. Produk & pengaturan utuh."""
+        with self.lock, self._conn() as c:
+            ids = [r["id"] for r in
+                   c.execute("SELECT id FROM transaksi").fetchall()]
+            n = self._hapus_transaksi_ids(c, ids, kembalikan_stok)
+        return {"dihapus": n, "semua": True,
+                "stok_dikembalikan": bool(kembalikan_stok)}
 
     def transaksi_detail(self, tid):
         """Satu transaksi + itemnya, untuk cetak ulang struk."""
@@ -492,18 +603,120 @@ def export_riwayat_csv(riwayat):
          "subtotal_item", "subtotal", "diskon", "pajak", "total",
          "dibayar", "kembalian"], baris)
 
-def export_laporan_csv(lap):
-    """Laporan harian -> CSV ringkas (bagian, nama, nilai)."""
-    baris = [["ringkasan", "tanggal", lap["tanggal"]],
-             ["ringkasan", "transaksi", lap["transaksi"]],
-             ["ringkasan", "omzet", lap["omzet"]]]
+def export_laporan_csv(lap, riwayat=None, toko=None):
+    """Laporan -> CSV terstruktur, rapi dibuka di Excel/Google Sheets.
+
+    Kolom tetap (bagian, nama, nilai, detail); semua angka ditulis sebagai
+    angka polos (bukan teks "Rp...") supaya bisa dijumlah/diolah di Sheets.
+    Bagian berurutan: judul toko + periode, ringkasan, per metode bayar,
+    produk terlaris, omzet per hari, daftar transaksi, stok menipis.
+    """
+    toko = toko or {}
+    baris = [["judul", "laporan", "Laporan Penjualan kasir-lite"],
+             ["judul", "toko", toko.get("nama_toko") or "Warung Saya"]]
+    if toko.get("alamat"):
+        baris.append(["judul", "alamat", toko["alamat"]])
+    if toko.get("telepon"):
+        baris.append(["judul", "telepon", toko["telepon"]])
+    baris += [["judul", "periode_dari", lap.get("dari", lap["tanggal"])],
+              ["judul", "periode_sampai", lap.get("sampai", lap["tanggal"])],
+              ["ringkasan", "tanggal", lap["tanggal"]],
+              ["ringkasan", "dari", lap.get("dari", lap["tanggal"])],
+              ["ringkasan", "sampai", lap.get("sampai", lap["tanggal"])],
+              ["ringkasan", "transaksi", lap["transaksi"]],
+              ["ringkasan", "omzet", lap["omzet"]],
+              ["ringkasan", "item_terjual", lap.get("item_terjual", 0)],
+              ["ringkasan", "rata_rata_per_transaksi",
+               lap.get("rata_rata", 0)]]
+    detail_metode = {d["metode"]: d
+                     for d in lap.get("per_metode_detail", [])}
     for metode in ("tunai", "qris", "kartu"):
-        baris.append(["per_metode", metode, lap["per_metode"].get(metode, 0)])
-    for t in lap["terlaris"]:
-        baris.append(["terlaris", t["nama"], f"{t['qty']} pcs / {t['nilai']}"])
+        d = detail_metode.get(metode, {})
+        baris.append(["per_metode", metode,
+                      lap["per_metode"].get(metode, 0),
+                      f"{d.get('transaksi', 0)} transaksi"])
+    for i, t in enumerate(lap["terlaris"], start=1):
+        baris.append(["terlaris", f"{i}. {t['nama']}", t["nilai"],
+                      f"{t['qty']} pcs"])
+    for h in lap.get("per_hari", []):
+        baris.append(["per_hari", h["tanggal"], h["omzet"],
+                      f"{h['transaksi']} transaksi"])
+    for t in riwayat or []:
+        item = ", ".join(f"{i['nama']} x{i['qty']}" for i in t["items"])
+        baris.append(["transaksi",
+                      f"#{t['id']} {t['waktu'].replace('T', ' ')}"
+                      f" {t['metode'].upper()}",
+                      t["total"], item])
     for p in lap["stok_menipis"]:
-        baris.append(["stok_menipis", p["nama"], p["stok"]])
-    return _csv_teks(["bagian", "nama", "nilai"], baris)
+        baris.append(["stok_menipis", p["nama"], p["stok"],
+                      f"stok minimum {p['stok_min']}"])
+    return _csv_teks(["bagian", "nama", "nilai", "detail"], baris)
+
+def _esc_html(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+def export_laporan_html(lap, riwayat=None, toko=None):
+    """Laporan HTML mandiri siap cetak / simpan PDF dari browser."""
+    toko = toko or {}
+    nama = _esc_html(toko.get("nama_toko") or "Warung Saya")
+    sub = " · ".join(_esc_html(x) for x in
+                      (toko.get("alamat"), toko.get("telepon")) if x)
+    metode_baris = "".join(
+        f"<tr><td>{m.upper()}</td><td class='n'>{d['transaksi']}</td>"
+        f"<td class='n'>{rupiah(d['total'])}</td></tr>"
+        for m, d in ((x["metode"], x)
+                     for x in lap.get("per_metode_detail", []))) or \
+        "<tr><td colspan='3'>Belum ada transaksi pada periode ini.</td></tr>"
+    terlaris_baris = "".join(
+        f"<tr><td>{i}. {_esc_html(t['nama'])}</td><td class='n'>{t['qty']}</td>"
+        f"<td class='n'>{rupiah(t['nilai'])}</td></tr>"
+        for i, t in enumerate(lap["terlaris"], start=1)) or \
+        "<tr><td colspan='3'>-</td></tr>"
+    hari_baris = "".join(
+        f"<tr><td>{h['tanggal']}</td><td class='n'>{h['transaksi']}</td>"
+        f"<td class='n'>{rupiah(h['omzet'])}</td></tr>"
+        for h in lap.get("per_hari", []))
+    trx_baris = "".join(
+        f"<tr><td>#{t['id']}</td><td>{t['waktu'].replace('T', ' ')}</td>"
+        f"<td>{_esc_html(', '.join(f'{i['nama']} x{i['qty']}' for i in t['items']))}</td>"
+        f"<td>{t['metode'].upper()}</td><td class='n'>{rupiah(t['total'])}</td></tr>"
+        for t in riwayat or []) or \
+        "<tr><td colspan='5'>Tidak ada transaksi pada periode ini.</td></tr>"
+    menipis = ", ".join(f"{_esc_html(p['nama'])} ({p['stok']})"
+                         for p in lap["stok_menipis"]) or "-"
+    return f"""<!DOCTYPE html><html lang="id"><head><meta charset="utf-8">
+<title>Laporan {nama} {lap.get('dari', '')} s.d. {lap.get('sampai', '')}</title>
+<style>body{{font-family:system-ui,sans-serif;color:#17251b;max-width:820px;
+margin:24px auto;padding:0 16px}}h1{{margin:0;color:#14632f}}
+.sub{{color:#5a6b5e}}.kartu{{display:grid;grid-template-columns:repeat(4,1fr);
+gap:10px;margin:16px 0}}.k{{background:#eef6ef;border:1px solid #cfe3d2;
+border-radius:12px;padding:12px}}.k b{{font-size:20px;color:#14632f;display:block}}
+table{{width:100%;border-collapse:collapse;margin:8px 0 20px}}
+td,th{{padding:8px;border-bottom:1px solid #dbe5dc;text-align:left}}
+.n{{text-align:right}}@media print{{body{{margin:0}}}}</style></head><body>
+<h1>{nama}</h1>{f'<div class="sub">{sub}</div>' if sub else ''}
+<h2>Laporan Penjualan</h2>
+<p class="sub">Periode {lap.get('dari', lap['tanggal'])} s.d.
+{lap.get('sampai', lap['tanggal'])}</p>
+<div class="kartu">
+<div class="k"><b>{rupiah(lap['omzet'])}</b>Omzet</div>
+<div class="k"><b>{lap['transaksi']}</b>Transaksi</div>
+<div class="k"><b>{rupiah(lap.get('rata_rata', 0))}</b>Rata-rata / transaksi</div>
+<div class="k"><b>{lap.get('item_terjual', 0)}</b>Item terjual</div></div>
+<h3>Per metode bayar</h3>
+<table><tr><th>Metode</th><th class="n">Transaksi</th><th class="n">Total</th></tr>
+{metode_baris}</table>
+<h3>Produk terlaris</h3>
+<table><tr><th>Produk</th><th class="n">Qty</th><th class="n">Nilai</th></tr>
+{terlaris_baris}</table>
+{f'<h3>Omzet per hari</h3><table><tr><th>Tanggal</th><th class="n">Transaksi</th><th class="n">Omzet</th></tr>{hari_baris}</table>' if hari_baris else ''}
+<h3>Daftar transaksi</h3>
+<table><tr><th>#</th><th>Waktu</th><th>Item</th><th>Metode</th>
+<th class="n">Total</th></tr>{trx_baris}</table>
+<p><b>Stok menipis:</b> {menipis}</p>
+<p class="sub">Dibuat oleh kasir-lite · {datetime.now().strftime('%Y-%m-%d %H:%M')}</p>
+</body></html>"""
 
 # ---------------------------------------------------------------- web UI
 
@@ -556,8 +769,26 @@ border-radius:12px}
 #qris-jumlah{font-size:34px;font-weight:900;margin:8px 0}
 .batal{width:100%;min-height:52px;font-size:17px;background:#fff;color:#b00020;
 border:2px solid #b00020;border-radius:14px;cursor:pointer;margin-top:8px}
+.kartu-ringkas{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}
+.ringkas{background:#eef6ef;border:2px solid #cfe3d2;border-radius:14px;padding:14px}
+.ringkas .angka{font-size:26px;font-weight:900;color:#14632f}
+.ringkas .label{font-size:13px;color:#5a6b5e}
+.bilah{height:14px;background:#e3ece4;border-radius:8px;overflow:hidden;flex:1}
+.bilah i{display:block;height:100%;background:#14632f}
+.preset{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.preset button{min-height:48px;padding:10px 16px;border-radius:12px;border:2px solid #14632f;background:#fff;cursor:pointer;font-size:15px}
+.preset button.pilih{background:#14632f;color:#fff;font-weight:800}
+.rentang{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:end}
+@media(max-width:640px){.rentang{grid-template-columns:1fr 1fr}}
+.bahaya{border:2px solid #f3c2c2;background:#fff7f7;border-radius:14px;padding:14px;margin-top:14px}
+.hapus-btn{background:#fff;border:2px solid #b00020;color:#b00020;border-radius:10px;padding:8px 12px;cursor:pointer;min-height:44px}
+.subtotal-hari{background:#eef6ef;font-weight:800}
 @media print{body{background:#fff}header,main>*,#qris-modal{display:none!important}
-#cetak{display:block!important}@page{margin:0}}
+#cetak{display:block!important}@page{margin:0}
+body.cetak-laporan header,body.cetak-laporan .tanpa-cetak{display:none!important}
+body.cetak-laporan main>*{display:none!important}
+body.cetak-laporan #tab-laporan{display:block!important}
+body.cetak-laporan #cetak{display:none!important}}
 </style></head><body>
 <header><div><b id="nama-toko-header">kasir-lite</b>
 <div id="info-toko-header" style="font-size:13px;opacity:.85"></div></div><nav>
@@ -607,13 +838,56 @@ sudah ada di-update stok + harganya, bukan dobel. Contoh:
 <p class="kecil">File export bisa diedit di Excel lalu di-import lagi di sini
 (formatnya sama persis).</p></div>
 <table id="tabel-produk" style="margin-top:12px"></table></section>
-<section id="tab-laporan" hidden><div class="panel" id="laporan"></div>
-<a class="unduh" href="/api/export/laporan.csv" download>⬇ Export laporan hari ini (CSV)</a>
-<a class="unduh" href="/api/export/riwayat.csv" download>⬇ Export riwayat transaksi (CSV)</a>
+<section id="tab-laporan" hidden>
+<div class="panel tanpa-cetak"><h2 style="margin:0">Periode laporan</h2>
+<div class="preset" id="preset-laporan">
+<button data-hari="0" class="pilih">Hari ini</button>
+<button data-hari="kemarin">Kemarin</button>
+<button data-hari="7">7 hari terakhir</button>
+<button data-hari="30">30 hari terakhir</button></div>
+<div class="rentang">
+<label class="kecil">Dari<input id="lap-dari" type="date"></label>
+<label class="kecil">Sampai<input id="lap-sampai" type="date"></label>
+<button class="utama" style="margin:0;min-height:52px" id="lap-terapkan">Terapkan</button></div></div>
+<div class="panel" id="laporan" style="margin-top:12px"></div>
+<div class="tanpa-cetak">
+<a class="unduh" id="export-laporan" href="/api/export/laporan.csv" download>⬇ Export laporan periode ini (CSV)</a>
+<a class="unduh" id="export-riwayat-lap" href="/api/export/riwayat.csv" download>⬇ Export riwayat periode ini (CSV)</a>
+<button class="unduh" id="cetak-laporan">🖨 Cetak laporan</button></div>
 </section>
 <section id="tab-riwayat" hidden>
-<a class="unduh" href="/api/export/riwayat.csv" download>⬇ Export riwayat transaksi (CSV)</a>
-<table id="tabel-riwayat"></table></section>
+<div class="panel"><h2 style="margin:0">Riwayat transaksi</h2>
+<p class="kecil"><b>Semua transaksi tersimpan selamanya</b> di database lokal
+kasir ini — bukan hanya hari ini — sampai kamu menghapusnya sendiri di bawah.
+Laporan yang memilih periode; riwayat adalah arsip lengkapnya.</p>
+<div class="preset" id="preset-riwayat">
+<button data-hari="semua" class="pilih">Semua</button>
+<button data-hari="0">Hari ini</button>
+<button data-hari="7">7 hari</button>
+<button data-hari="30">30 hari</button></div>
+<div class="rentang">
+<label class="kecil">Dari<input id="rw-dari" type="date"></label>
+<label class="kecil">Sampai<input id="rw-sampai" type="date"></label>
+<button class="utama" style="margin:0;min-height:52px" id="rw-terapkan">Terapkan</button></div>
+<input id="rw-cari" placeholder="Cari produk / metode / nomor transaksi…" style="margin-top:8px">
+<p class="kecil" id="rw-ringkas"></p>
+<a class="unduh" id="export-riwayat" href="/api/export/riwayat.csv" download>⬇ Export riwayat tampil (CSV)</a></div>
+<table id="tabel-riwayat" style="margin-top:12px"></table>
+<div class="bahaya"><h3 style="margin:0;color:#b00020">Hapus riwayat</h3>
+<p class="kecil">Menghapus riwayat <b>tidak</b> menghapus produk atau
+pengaturan toko. Transaksi yang dihapus hilang dari laporan. Hapus satu
+transaksi (tombol Hapus di barisnya) mengembalikan stok; hapus massal di
+bawah secara bawaan <b>tidak</b> mengembalikan stok, kecuali kotaknya
+dicentang. <b>Tidak bisa dibatalkan</b> — export CSV dulu kalau ragu.</p>
+<div class="rentang">
+<label class="kecil">Hapus dari<input id="hapus-dari" type="date"></label>
+<label class="kecil">Sampai<input id="hapus-sampai" type="date"></label>
+<button class="hapus-btn" id="hapus-rentang">Hapus rentang ini</button></div>
+<label class="kecil" style="display:block;margin:10px 0">
+<input type="checkbox" id="hapus-kembalikan-stok" style="width:auto">
+ Kembalikan stok produk dari transaksi yang dihapus massal</label>
+<button class="hapus-btn" id="hapus-semua">Hapus SEMUA riwayat</button>
+<div id="pesan-hapus"></div></div></section>
 <section id="tab-pengaturan" hidden>
 <div class="panel"><h2>Pengaturan toko</h2>
 <p class="kecil">Nama dan info ini muncul di kepala aplikasi dan di struk.</p>
@@ -776,22 +1050,119 @@ $("import-csv").onclick=async()=>{try{const h=await api("/api/produk/import",
    `Baris ${k.baris??"-"}: ${esc(k.alasan)}`).join("<br>"):"")+"</div>";
  muatProduk()}catch(e){$("hasil-import").innerHTML=
   `<div class="peringatan">${esc(e.message)}</div>`}};
-async function muatLaporan(){const l=await api("/api/laporan");
- $("laporan").innerHTML=`<h2>Laporan ${l.tanggal}</h2>
- <div class="total" style="text-align:left">${rp(l.omzet)}</div>
- <p>${l.transaksi} transaksi · Tunai ${rp(l.per_metode.tunai||0)} ·
- QRIS ${rp(l.per_metode.qris||0)} · Kartu ${rp(l.per_metode.kartu||0)}</p>
- <h3>Produk terlaris</h3>`+(l.terlaris.length?l.terlaris.map(t=>
- `<div class="baris"><span>${t.nama}</span><span>${t.qty} pcs · ${rp(t.nilai)}</span></div>`).join("")
- :'<p class="kecil">Belum ada penjualan hari ini.</p>')+
+const tglISO=d=>d.toLocaleDateString("sv-SE");
+function rentangPreset(v){const kini=new Date();
+ if(v==="semua")return{dari:"",sampai:""};
+ if(v==="kemarin"){const k=new Date(kini);k.setDate(k.getDate()-1);
+  return{dari:tglISO(k),sampai:tglISO(k)}}
+ const n=+v||0;const awal=new Date(kini);awal.setDate(awal.getDate()-n);
+ if(n>0)awal.setDate(awal.getDate()+1);
+ return{dari:tglISO(awal),sampai:tglISO(kini)}}
+function pasangPreset(idWadah,idDari,idSampai,muat){
+ document.querySelectorAll("#"+idWadah+" button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("#"+idWadah+" button").forEach(x=>
+   x.classList.toggle("pilih",x===b));
+  const r=rentangPreset(b.dataset.hari);
+  $(idDari).value=r.dari;$(idSampai).value=r.sampai;muat()})}
+async function muatLaporan(){const dari=$("lap-dari").value,
+ sampai=$("lap-sampai").value;
+ const qs=dari||sampai?`?dari=${dari}&sampai=${sampai}`:"";
+ const l=await api("/api/laporan"+qs);
+ $("lap-dari").value=l.dari;$("lap-sampai").value=l.sampai;
+ $("export-laporan").href="/api/export/laporan.csv?dari="+l.dari+"&sampai="+l.sampai;
+ $("export-riwayat-lap").href="/api/export/riwayat.csv?dari="+l.dari+"&sampai="+l.sampai;
+ let unduhHtml=$("export-laporan-html");
+ if(!unduhHtml){unduhHtml=document.createElement("a");
+  unduhHtml.id="export-laporan-html";unduhHtml.className="unduh";
+  unduhHtml.textContent="⬇ Unduh laporan rapi (HTML, siap cetak/PDF)";
+  $("export-laporan").after(unduhHtml)}
+ unduhHtml.href="/api/export/laporan.html?dari="+l.dari+"&sampai="+l.sampai;
+ const maks=Math.max(1,...l.per_metode_detail.map(d=>d.total));
+ $("laporan").innerHTML=
+ `<h2 style="margin:0">Laporan ${l.dari===l.sampai?l.dari:l.dari+" s.d. "+l.sampai}</h2>
+ <div class="kartu-ringkas">
+ <div class="ringkas"><div class="angka">${rp(l.omzet)}</div><div class="label">Omzet</div></div>
+ <div class="ringkas"><div class="angka">${l.transaksi}</div><div class="label">Transaksi</div></div>
+ <div class="ringkas"><div class="angka">${rp(l.rata_rata)}</div><div class="label">Rata-rata / transaksi</div></div>
+ <div class="ringkas"><div class="angka">${l.item_terjual}</div><div class="label">Item terjual</div></div></div>
+ <h3>Per metode bayar</h3>`+(l.per_metode_detail.length?
+  l.per_metode_detail.map(d=>`<div class="baris"><span style="min-width:90px">
+   <b>${d.metode.toUpperCase()}</b><div class="kecil">${d.transaksi} transaksi</div></span>
+   <span class="bilah"><i style="width:${Math.round(d.total/maks*100)}%"></i></span>
+   <b>${rp(d.total)}</b></div>`).join("")
+  :'<p class="kecil">Belum ada penjualan pada periode ini.</p>')+
+ `<h3>Produk terlaris</h3>`+(l.terlaris.length?
+  "<table><tr><th>#</th><th>Produk</th><th>Qty</th><th>Nilai</th></tr>"+
+  l.terlaris.map((t,i)=>`<tr><td>${i+1}</td><td>${esc(t.nama)}</td>
+   <td>${t.qty} pcs</td><td><b>${rp(t.nilai)}</b></td></tr>`).join("")+"</table>"
+  :'<p class="kecil">-</p>')+
+ (l.per_hari.length>1?`<h3>Omzet per hari</h3>`+l.per_hari.map(h=>
+  `<div class="baris"><span>${h.tanggal}</span>
+   <span class="kecil">${h.transaksi} transaksi</span><b>${rp(h.omzet)}</b></div>`).join(""):"")+
  (l.stok_menipis.length?`<div class="peringatan"><b>Stok menipis:</b> `+
-  l.stok_menipis.map(p=>`${p.nama} (${p.stok})`).join(", ")+"</div>":"")}
-async function muatRiwayat(){const r=await api("/api/riwayat");
- $("tabel-riwayat").innerHTML="<tr><th>#</th><th>Waktu</th><th>Item</th><th>Metode</th><th>Total</th><th></th></tr>"+
- r.map(t=>`<tr><td>${t.id}</td><td>${t.waktu.replace("T"," ")}</td>
- <td>${t.items.map(i=>`${esc(i.nama)} x${i.qty}`).join(", ")}</td>
- <td>${t.metode.toUpperCase()}</td><td><b>${rp(t.total)}</b></td>
- <td><button onclick="cetakStruk(${t.id})">Cetak ulang</button></td></tr>`).join("")}
+  l.stok_menipis.map(p=>`${esc(p.nama)} (${p.stok})`).join(", ")+"</div>":"")}
+async function muatRiwayat(){const dari=$("rw-dari").value,
+ sampai=$("rw-sampai").value,q=$("rw-cari").value.trim();
+ const params=new URLSearchParams();
+ if(dari)params.set("dari",dari);if(sampai)params.set("sampai",sampai);
+ if(q)params.set("q",q);
+ const qs=params.toString()?"?"+params:"";
+ const r=await api("/api/riwayat"+qs);
+ $("export-riwayat").href="/api/export/riwayat.csv"+qs;
+ const total=r.reduce((s,t)=>s+t.total,0);
+ $("rw-ringkas").textContent=r.length?
+  `Menampilkan ${r.length} transaksi · total ${rp(total)}`:
+  "Tidak ada transaksi pada filter ini.";
+ let html="<tr><th>#</th><th>Waktu</th><th>Item</th><th>Metode</th><th>Total</th><th></th></tr>";
+ let hariTerakhir="";
+ for(const t of r){const hari=t.waktu.slice(0,10);
+  if(hari!==hariTerakhir){hariTerakhir=hari;
+   const sub=r.filter(x=>x.waktu.slice(0,10)===hari)
+    .reduce((s,x)=>s+x.total,0);
+   const n=r.filter(x=>x.waktu.slice(0,10)===hari).length;
+   html+=`<tr class="subtotal-hari"><td colspan="4">${hari} · ${n} transaksi</td>
+    <td>${rp(sub)}</td><td></td></tr>`}
+  html+=`<tr><td>${t.id}</td><td>${t.waktu.replace("T"," ")}</td>
+  <td>${t.items.map(i=>`${esc(i.nama)} x${i.qty}`).join(", ")}</td>
+  <td>${t.metode.toUpperCase()}</td><td><b>${rp(t.total)}</b></td>
+  <td><button onclick="cetakStruk(${t.id})">Cetak ulang</button>
+  <button class="hapus-btn" onclick="hapusTransaksi(${t.id},${t.total})">Hapus</button></td></tr>`}
+ $("tabel-riwayat").innerHTML=html}
+async function hapusTransaksi(id,total){
+ if(!confirm(`Hapus transaksi #${id} (${rp(total)})?\n`+
+  "Stok produknya dikembalikan dan transaksi hilang dari laporan. "+
+  "Tidak bisa dibatalkan."))return;
+ try{await api("/api/transaksi/hapus",{method:"POST",
+  headers:{"Content-Type":"application/json"},body:JSON.stringify({id})});
+  await muatProduk();muatRiwayat()}catch(e){alert(e.message)}}
+async function hapusRiwayatMassal(semua){
+ const dari=$("hapus-dari").value,sampai=$("hapus-sampai").value;
+ if(!semua&&(!dari||!sampai)){alert("Pilih tanggal dari dan sampai dulu.");return}
+ const lingkup=semua?"SEMUA riwayat transaksi":
+  `riwayat ${dari} s.d. ${sampai}`;
+ if(!confirm(`Hapus ${lingkup}?\nProduk & pengaturan toko tidak ikut terhapus. `+
+  "Tidak bisa dibatalkan — export CSV dulu kalau ragu."))return;
+ const ketik=prompt(`Konfirmasi terakhir: ketik HAPUS untuk menghapus ${lingkup}.`);
+ if((ketik||"").trim().toUpperCase()!=="HAPUS"){
+  $("pesan-hapus").innerHTML='<div class="peringatan">Dibatalkan: konfirmasi tidak cocok.</div>';return}
+ try{const h=await api("/api/riwayat/hapus",{method:"POST",
+  headers:{"Content-Type":"application/json"},body:JSON.stringify({
+   semua,dari,sampai,konfirmasi:ketik,
+   kembalikan_stok:$("hapus-kembalikan-stok").checked})});
+  $("pesan-hapus").innerHTML=`<div class="peringatan">${h.dihapus} transaksi dihapus`+
+   (h.stok_dikembalikan?", stok dikembalikan.":", stok tidak diubah.")+"</div>";
+  await muatProduk();muatRiwayat()}catch(e){
+  $("pesan-hapus").innerHTML=`<div class="peringatan">${esc(e.message)}</div>`}}
+pasangPreset("preset-laporan","lap-dari","lap-sampai",muatLaporan);
+pasangPreset("preset-riwayat","rw-dari","rw-sampai",muatRiwayat);
+$("lap-terapkan").onclick=muatLaporan;
+$("rw-terapkan").onclick=muatRiwayat;
+$("rw-cari").addEventListener("input",()=>{clearTimeout(window._rwT);
+ window._rwT=setTimeout(muatRiwayat,300)});
+$("hapus-rentang").onclick=()=>hapusRiwayatMassal(false);
+$("hapus-semua").onclick=()=>hapusRiwayatMassal(true);
+$("cetak-laporan").onclick=()=>{document.body.classList.add("cetak-laporan");
+ window.print();setTimeout(()=>document.body.classList.remove("cetak-laporan"),500)};
 function tampilPengaturan(){const p=pengaturan;
  $("nama-toko-header").textContent=p.nama_toko||"kasir-lite";
  $("info-toko-header").textContent=[p.alamat,p.telepon].filter(Boolean).join(" · ");
@@ -890,9 +1261,20 @@ def buat_handler(db):
                 elif u.path == "/api/pengaturan":
                     self._json(db.pengaturan())
                 elif u.path == "/api/riwayat":
-                    self._json(db.riwayat())
+                    p = parse_qs(u.query)
+                    self._json(db.riwayat(
+                        limit=int(p.get("limit", ["500"])[0]),
+                        dari=p.get("dari", [None])[0],
+                        sampai=p.get("sampai", [None])[0],
+                        q=p.get("q", [""])[0]))
                 elif u.path == "/api/laporan":
-                    self._json(db.laporan_harian())
+                    p = parse_qs(u.query)
+                    if p.get("dari") or p.get("sampai"):
+                        self._json(db.laporan(p.get("dari", [None])[0],
+                                               p.get("sampai", [None])[0]))
+                    else:
+                        self._json(db.laporan_harian(
+                            p.get("tanggal", [None])[0]))
                 elif u.path.startswith("/api/transaksi/"):
                     d = db.transaksi_detail(u.path.rsplit("/", 1)[1])
                     if d is None:
@@ -903,13 +1285,38 @@ def buat_handler(db):
                     self._csv(export_produk_csv(db.produk_list()),
                               "produk-kasir-lite.csv")
                 elif u.path == "/api/export/riwayat.csv":
-                    self._csv(export_riwayat_csv(db.riwayat(limit=100000)),
-                              "riwayat-transaksi.csv")
-                elif u.path == "/api/export/laporan.csv":
-                    tanggal = parse_qs(u.query).get("tanggal", [None])[0]
-                    lap = db.laporan_harian(tanggal)
-                    self._csv(export_laporan_csv(lap),
-                              f"laporan-{lap['tanggal']}.csv")
+                    p = parse_qs(u.query)
+                    self._csv(export_riwayat_csv(db.riwayat(
+                        limit=100000, dari=p.get("dari", [None])[0],
+                        sampai=p.get("sampai", [None])[0],
+                        q=p.get("q", [""])[0])),
+                        "riwayat-transaksi.csv")
+                elif u.path in ("/api/export/laporan.csv",
+                                "/api/export/laporan.html"):
+                    p = parse_qs(u.query)
+                    if p.get("dari") or p.get("sampai"):
+                        lap = db.laporan(p.get("dari", [None])[0],
+                                          p.get("sampai", [None])[0])
+                    else:
+                        lap = db.laporan_harian(p.get("tanggal", [None])[0])
+                    rw = db.riwayat(limit=100000, dari=lap["dari"],
+                                     sampai=lap["sampai"])
+                    toko = db.pengaturan()
+                    if u.path.endswith(".html"):
+                        body = export_laporan_html(lap, rw, toko).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type",
+                                         "text/html; charset=utf-8")
+                        self.send_header(
+                            "Content-Disposition",
+                            f'attachment; filename="laporan-'
+                            f'{lap["dari"]}-{lap["sampai"]}.html"')
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self._csv(export_laporan_csv(lap, rw, toko),
+                                  f"laporan-{lap['dari']}-{lap['sampai']}.csv")
                 else:
                     self._json({"error": "tidak ditemukan"}, 404)
             except Exception as e:
@@ -935,6 +1342,22 @@ def buat_handler(db):
                     self._json({"ok": True})
                 elif self.path == "/api/pengaturan":
                     self._json(db.pengaturan_simpan(d))
+                elif self.path == "/api/transaksi/hapus":
+                    self._json(db.transaksi_hapus(
+                        d["id"], d.get("kembalikan_stok", True)))
+                elif self.path == "/api/riwayat/hapus":
+                    # Hapus massal wajib konfirmasi ketik HAPUS (cek server,
+                    # bukan cuma UI) supaya tidak terhapus tidak sengaja.
+                    if str(d.get("konfirmasi", "")).strip().upper() != "HAPUS":
+                        raise ValueError(
+                            "Ketik HAPUS untuk mengonfirmasi hapus riwayat")
+                    if d.get("semua"):
+                        self._json(db.riwayat_bersihkan_semua(
+                            d.get("kembalikan_stok", False)))
+                    else:
+                        self._json(db.riwayat_hapus_rentang(
+                            d["dari"], d["sampai"],
+                            d.get("kembalikan_stok", False)))
                 else:
                     self._json({"error": "tidak ditemukan"}, 404)
             except (ValueError, KeyError) as e:

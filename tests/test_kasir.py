@@ -4,10 +4,10 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from kasir import (DB, export_laporan_csv, export_produk_csv,
-                   export_riwayat_csv, hitung_total, hitung_kembalian,
-                   parse_csv_produk, parse_harga, rupiah, teks_struk,
-                   validasi_qris_gambar)
+from kasir import (DB, export_laporan_csv, export_laporan_html,
+                   export_produk_csv, export_riwayat_csv, hitung_total,
+                   hitung_kembalian, parse_csv_produk, parse_harga, rupiah,
+                   teks_struk, validasi_qris_gambar)
 
 
 class TestLogika(unittest.TestCase):
@@ -234,7 +234,7 @@ class TestExportCSV(unittest.TestCase):
         teks = export_laporan_csv(self.db.laporan_harian())
         self.assertIn("ringkasan,omzet,6000", teks)
         self.assertIn("per_metode,qris,6000", teks)
-        self.assertIn("terlaris,Kopi Sachet,3 pcs / 6000", teks)
+        self.assertIn("terlaris,1. Kopi Sachet,6000,3 pcs", teks)
         self.assertIn("stok_menipis,Roti Tawar,0", teks)
 
     def test_transaksi_detail_untuk_cetak_ulang(self):
@@ -317,6 +317,108 @@ class TestPengaturanToko(unittest.TestCase):
             self.assertIn(wajib, teks)
         d = self.db.transaksi_detail(r["id"])  # cetak ulang dari riwayat
         self.assertEqual(d["toko"]["nama_toko"], "Warung Bu Sari")
+
+
+class TestLaporanRiwayatHapus(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        os.unlink(self.tmp.name)
+        self.db = DB(self.tmp.name)
+        self.kopi = self.db.produk_list("kopi")[0]
+        # Transaksi hari ini + dua hari lalu (waktu digeser manual).
+        import sqlite3
+        r1 = self.db.checkout([{"produk_id": self.kopi["id"], "qty": 2}],
+                              "tunai", dibayar=10000)          # 4000
+        r2 = self.db.checkout([{"produk_id": self.kopi["id"], "qty": 1}],
+                              "qris", 0)                        # 2000, lama
+        self.r1, self.r2 = r1, r2
+        from datetime import date, timedelta
+        self.hari_ini = date.today().isoformat()
+        self.lama = (date.today() - timedelta(days=2)).isoformat()
+        with sqlite3.connect(self.tmp.name) as c:
+            c.execute("UPDATE transaksi SET waktu=? WHERE id=?",
+                      (self.lama + "T09:00:00", r2["id"]))
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+
+    def test_laporan_rentang_agregasi(self):
+        lap = self.db.laporan(self.lama, self.hari_ini)
+        self.assertEqual((lap["transaksi"], lap["omzet"]), (2, 6000))
+        self.assertEqual(lap["item_terjual"], 3)
+        self.assertEqual(lap["rata_rata"], 3000)
+        self.assertEqual(lap["per_metode"], {"tunai": 4000, "qris": 2000})
+        self.assertEqual(len(lap["per_hari"]), 2)
+        hanya_lama = self.db.laporan(self.lama, self.lama)
+        self.assertEqual((hanya_lama["transaksi"], hanya_lama["omzet"]),
+                         (1, 2000))
+        with self.assertRaises(ValueError):  # rentang terbalik
+            self.db.laporan(self.hari_ini, self.lama)
+        with self.assertRaises(ValueError):  # format salah
+            self.db.laporan("14-12-2026", self.hari_ini)
+
+    def test_riwayat_filter_tanggal_dan_cari(self):
+        self.assertEqual(len(self.db.riwayat()), 2)  # semua, bukan cuma hari ini
+        lama = self.db.riwayat(dari=self.lama, sampai=self.lama)
+        self.assertEqual([t["id"] for t in lama], [self.r2["id"]])
+        self.assertEqual(len(self.db.riwayat(q="kopi")), 2)
+        self.assertEqual(len(self.db.riwayat(q="qris")), 1)
+        self.assertEqual(len(self.db.riwayat(q=str(self.r1["id"]))), 1)
+        self.assertEqual(self.db.riwayat(q="tidak-ada"), [])
+
+    def test_hapus_satu_transaksi_stok_kembali(self):
+        stok_sebelum = self.db.produk_list("kopi")[0]["stok"]
+        h = self.db.transaksi_hapus(self.r1["id"])
+        self.assertEqual(h["dihapus"], 1)
+        self.assertTrue(h["stok_dikembalikan"])
+        self.assertEqual(self.db.produk_list("kopi")[0]["stok"],
+                         stok_sebelum + 2)
+        lap = self.db.laporan(self.lama, self.hari_ini)
+        self.assertEqual((lap["transaksi"], lap["omzet"]), (1, 2000))
+        with self.assertRaises(ValueError):
+            self.db.transaksi_hapus(99999)
+
+    def test_hapus_rentang_tanpa_stok_produk_pengaturan_utuh(self):
+        self.db.pengaturan_simpan({"nama_toko": "Warung Uji"})
+        stok_sebelum = self.db.produk_list("kopi")[0]["stok"]
+        h = self.db.riwayat_hapus_rentang(self.lama, self.lama)
+        self.assertEqual(h["dihapus"], 1)
+        self.assertFalse(h["stok_dikembalikan"])
+        self.assertEqual(self.db.produk_list("kopi")[0]["stok"], stok_sebelum)
+        self.assertGreaterEqual(len(self.db.produk_list()), 10)
+        self.assertEqual(self.db.pengaturan()["nama_toko"], "Warung Uji")
+        self.assertEqual(len(self.db.riwayat()), 1)
+
+    def test_bersihkan_semua_dengan_stok_opsional(self):
+        stok_sebelum = self.db.produk_list("kopi")[0]["stok"]
+        h = self.db.riwayat_bersihkan_semua(kembalikan_stok=True)
+        self.assertEqual(h["dihapus"], 2)
+        self.assertEqual(self.db.riwayat(), [])
+        self.assertEqual(self.db.produk_list("kopi")[0]["stok"],
+                         stok_sebelum + 3)
+        self.assertEqual(self.db.laporan()["transaksi"], 0)
+
+    def test_unduhan_laporan_csv_terstruktur_dan_html(self):
+        self.db.pengaturan_simpan({"nama_toko": "Warung Uji",
+                                   "alamat": "Jl. Melati"})
+        lap = self.db.laporan(self.lama, self.hari_ini)
+        rw = self.db.riwayat(dari=self.lama, sampai=self.hari_ini)
+        teks = export_laporan_csv(lap, rw, self.db.pengaturan())
+        for wajib in ("judul,toko,Warung Uji",
+                      f"judul,periode_dari,{self.lama}",
+                      "ringkasan,omzet,6000",          # angka polos
+                      "ringkasan,rata_rata_per_transaksi,3000",
+                      "per_metode,tunai,4000,1 transaksi",
+                      "terlaris,1. Kopi Sachet,6000,3 pcs",
+                      f"per_hari,{self.lama},2000,1 transaksi",
+                      "transaksi,#"):
+            self.assertIn(wajib, teks)
+        self.assertNotIn("Rp6.000", teks)  # bukan teks rupiah di CSV
+        html = export_laporan_html(lap, rw, self.db.pengaturan())
+        for wajib in ("Warung Uji", "Laporan Penjualan", "Rp6.000",
+                      "Per metode bayar", "Daftar transaksi", "Kopi Sachet"):
+            self.assertIn(wajib, html)
 
 
 if __name__ == "__main__":

@@ -41,11 +41,24 @@ sekalipun.
 - **Cetak struk thermal 58/80mm** — pilih lebar kertas di layar kasir,
   tombol **Cetak struk** setelah bayar, dan **Cetak ulang** dari riwayat
   (lihat "Cetak struk" di bawah).
-- **Riwayat transaksi** dan **laporan harian** — omzet, jumlah
-  transaksi, tunai vs QRIS vs kartu, produk terlaris, stok menipis.
-- **Export CSV** — laporan harian, riwayat transaksi (satu baris per
-  item), dan katalog produk; file produk hasil export bisa diedit di
-  Excel lalu di-import lagi (format sama persis).
+- **Laporan per periode** — preset Hari ini/Kemarin/7 hari/30 hari atau
+  rentang tanggal bebas; kartu ringkasan (omzet, transaksi, rata-rata,
+  item terjual), per metode bayar dengan bar proporsi, produk terlaris
+  berperingkat, omzet per hari, stok menipis, dan tombol cetak laporan.
+- **Riwayat transaksi selamanya** — semua transaksi tersimpan di SQLite
+  lokal, bukan hanya hari ini, sampai kamu menghapusnya sendiri. Filter
+  rentang tanggal + pencarian produk/metode/nomor, tergrup per hari
+  dengan subtotal harian.
+- **Hapus riwayat** — hapus satu transaksi (stok dikembalikan, untuk
+  koreksi salah input), hapus rentang tanggal, atau hapus semua riwayat
+  (konfirmasi ganda + ketik `HAPUS`; produk & pengaturan tidak ikut
+  terhapus; stok massal hanya dikembalikan bila kotaknya dicentang).
+- **Unduhan laporan rapi** — CSV terstruktur (judul toko, periode,
+  ringkasan, per metode, terlaris, per hari, daftar transaksi, stok
+  menipis; angka polos siap diolah di Excel/Google Sheets) dan laporan
+  **HTML** mandiri siap cetak/simpan PDF. Export riwayat (satu baris per
+  item) dan katalog produk juga ada; file produk bisa diedit di Excel
+  lalu di-import lagi (format sama persis).
 - **Data demo** 10 produk warung supaya bisa langsung dicoba.
 - **Offline total** — server lokal, database SQLite satu file, mudah
   di-backup (copy file-nya).
@@ -155,17 +168,42 @@ otomatis (auto-cutter). Cetak langsung ESC/POS ke printer Bluetooth/USB
 tanpa dialog ada di roadmap — itu butuh agen lokal/driver khusus, belum
 dibuat dan tidak kami pura-purakan sudah ada.
 
-## Export laporan & data (CSV)
+## Export laporan & data (CSV/HTML)
 
-- Tab **Laporan**: tombol export laporan hari ini + riwayat transaksi.
-- Tab **Riwayat**: export riwayat transaksi (satu baris per item:
-  waktu, metode, produk, harga, qty, total, dibayar, kembalian).
+- Tab **Laporan**: unduh laporan periode yang sedang ditampilkan sebagai
+  **CSV terstruktur** (bagian berurutan: judul toko + periode, ringkasan,
+  per metode bayar, produk terlaris, omzet per hari, daftar transaksi,
+  stok menipis — kolom `bagian,nama,nilai,detail`, semua angka polos
+  tanpa "Rp" supaya bisa dijumlah/diolah di Excel/Google Sheets) atau
+  **HTML rapi** siap cetak/simpan PDF dari browser. Ada juga export
+  riwayat periode itu.
+- Tab **Riwayat**: export riwayat yang sedang tampil (filter tanggal +
+  pencarian ikut terbawa; satu baris per item: waktu, metode, produk,
+  harga, qty, total, dibayar, kembalian).
 - Tab **Produk & Stok**: export katalog produk — edit di Excel/Google
   Sheets, lalu import lagi lewat tombol import di tab yang sama.
 
-Lewat API: `GET /api/export/laporan.csv` (opsional `?tanggal=YYYY-MM-DD`),
-`GET /api/export/riwayat.csv`, `GET /api/export/produk.csv`. File CSV
-memakai BOM UTF-8 supaya Excel membaca huruf Indonesia dengan benar.
+Lewat API: `GET /api/export/laporan.csv?dari=YYYY-MM-DD&sampai=YYYY-MM-DD`
+(atau `?tanggal=` untuk satu hari), `GET /api/export/laporan.html`
+(parameter sama), `GET /api/export/riwayat.csv` (opsional
+`?dari=&sampai=&q=`), `GET /api/export/produk.csv`. File CSV memakai BOM
+UTF-8 supaya Excel membaca huruf Indonesia dengan benar.
+
+## Riwayat & menghapusnya
+
+Riwayat menyimpan **semua** transaksi selamanya di file SQLite lokal —
+bukan hanya hari ini. Yang memilih hari/periode adalah laporan dan
+filter riwayat. Untuk membersihkan:
+
+- **Satu transaksi**: tombol **Hapus** di baris riwayat → konfirmasi →
+  transaksi hilang dari laporan dan **stok produknya dikembalikan**
+  (cocok untuk koreksi salah input).
+- **Rentang tanggal / semua riwayat**: panel merah di bawah tab Riwayat
+  → konfirmasi → ketik `HAPUS`. Produk dan pengaturan toko tidak ikut
+  terhapus. Stok secara bawaan **tidak** dikembalikan untuk hapus massal
+  (riwayat lama yang dibersihkan bukan penjualan batal); centang
+  kotaknya bila memang ingin stok dikembalikan.
+- Penghapusan tidak bisa dibatalkan — export CSV dulu kalau ragu.
 
 ## Tes
 
@@ -173,13 +211,16 @@ memakai BOM UTF-8 supaya Excel membaca huruf Indonesia dengan benar.
 python3 -m unittest discover -s tests -v
 ```
 
-27 tes: logika total/diskon/pajak/kembalian, checkout memotong stok,
+33 tes: logika total/diskon/pajak/kembalian, checkout memotong stok,
 penolakan stok tidak cukup, CRUD produk, laporan harian, riwayat,
 import CSV (parsing harga/header, duplikat SKU/barcode, baris invalid),
 export CSV (round-trip produk export→import, riwayat per item,
-laporan, detail transaksi untuk cetak ulang struk), dan pengaturan toko
+laporan, detail transaksi untuk cetak ulang struk), pengaturan toko
 (persisten, simpan sebagian, validasi gambar QRIS, struk memuat
-identitas toko).
+identitas toko), dan laporan/riwayat (agregasi rentang tanggal, filter
++ pencarian riwayat, hapus satu transaksi mengembalikan stok, hapus
+rentang/semua tanpa menyentuh produk & pengaturan, unduhan laporan CSV
+terstruktur + HTML).
 
 ## Roadmap
 
@@ -189,6 +230,9 @@ identitas toko).
 - ~~Cetak struk thermal 58/80mm~~ (selesai lewat dialog print browser)
 - ~~Pengaturan toko + QRIS statis~~ (selesai — tab Pengaturan, QR tampil
   besar saat checkout, konfirmasi manual "Sudah dibayar")
+- ~~Laporan per periode + unduhan rapi + hapus riwayat~~ (selesai —
+  preset/rentang tanggal, CSV terstruktur + HTML siap cetak, filter &
+  pencarian riwayat, hapus satu/rentang/semua dengan konfirmasi)
 - QRIS dinamis via payment gateway (Midtrans/Xendit/dll: nominal
   tertanam, konfirmasi otomatis via webhook, butuh akun merchant +
   API key + komponen online)
