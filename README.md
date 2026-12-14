@@ -62,6 +62,10 @@ sekalipun.
   item) dan katalog produk juga ada; file produk bisa diedit di Excel
   lalu di-import lagi (format sama persis).
 - **Data demo** 10 produk warung supaya bisa langsung dicoba.
+- **HP + PC satu data (mode LAN)** — jalankan `python3 kasir.py --lan`
+  di PC kasir; HP/tablet/PC lain di Wi-Fi yang sama membuka alamatnya di
+  browser (tanpa instal), login PIN, dan berbagi produk/stok/riwayat yang
+  sama. Checkout dua kasir bersamaan tidak bisa oversell stok.
 - **Offline total** — server lokal, database SQLite satu file, mudah
   di-backup (copy file-nya).
 
@@ -74,9 +78,48 @@ python3 kasir.py            # http://127.0.0.1:8765
 python3 kasir.py --port 9000 --db toko-saya.db
 ```
 
-Buka alamatnya di browser HP/tablet/PC di jaringan yang sama
-(ganti `127.0.0.1` dengan IP komputer kasir bila perlu mengubah bind
-address di kode).
+Mode bawaan hanya bisa dibuka dari komputer itu sendiri
+(`127.0.0.1`) — paling aman untuk satu kasir.
+
+## Pakai di HP + PC (satu Wi-Fi)
+
+Satu PC jadi "server kasir", HP/tablet/PC lain jadi layar kasir
+tambahan dengan data yang sama persis (produk, stok, riwayat, laporan).
+Tidak ada yang perlu diinstal di HP.
+
+1. Di PC kasir, jalankan mode LAN:
+
+   ```bash
+   python3 kasir.py --lan            # PIN dibuat acak, tampil di terminal
+   python3 kasir.py --lan --pin 123456   # atau tentukan PIN sendiri
+   ```
+
+   Terminal menampilkan alamat untuk HP, misalnya
+   `http://192.168.1.10:8765`, beserta PIN login.
+
+2. Sambungkan HP ke **Wi-Fi yang sama** dengan PC kasir, lalu buka
+   alamat itu di browser HP. Cara gampang: di PC buka
+   `http://127.0.0.1:8765/connect` (atau tombol **HP/PC** di aplikasi)
+   dan pindai QR-nya dengan kamera HP.
+3. Masukkan PIN kasir. Sesi berlaku 12 jam per perangkat; tombol
+   **Keluar** mengakhirinya. PIN salah dibatasi 5x per 5 menit.
+4. Selesai — transaksi dari HP langsung memotong stok yang sama dan
+   muncul di riwayat/laporan PC, begitu juga sebaliknya. Dua kasir
+   checkout bersamaan tidak bisa menjual stok yang sama dua kali.
+
+Catatan jujur soal batasnya:
+
+- Ini **jaringan lokal toko saja**, bukan internet. PC kasir harus
+  menyala dan HP harus satu Wi-Fi; dari luar toko tidak bisa dibuka.
+- Karena data penjualan terbuka ke jaringan Wi-Fi, mode LAN **wajib
+  PIN**. Pakai Wi-Fi toko yang berpassword, jangan Wi-Fi publik, dan
+  jangan teruskan (port-forward) port kasir ke internet — koneksinya
+  HTTP biasa tanpa enkripsi.
+- Alamat IP PC bisa berubah setelah restart router; kalau alamat lama
+  tidak terbuka, lihat alamat baru di terminal atau halaman `/connect`.
+  (IP statis/DHCP reservation di router membuatnya tetap.)
+- Multi-cabang / akses dari mana saja butuh versi cloud (VPS + HTTPS +
+  akun per pengguna) — itu roadmap, belum ada di kasir-lite.
 
 ## Import produk dari CSV
 
@@ -226,7 +269,7 @@ filter riwayat. Untuk membersihkan:
 python3 -m unittest discover -s tests -v
 ```
 
-45 tes: logika total/diskon/pajak/kembalian, checkout memotong stok,
+50 tes: logika total/diskon/pajak/kembalian, checkout memotong stok,
 penolakan stok tidak cukup, CRUD produk, laporan harian, riwayat,
 import CSV (parsing harga/header, duplikat SKU/barcode, baris invalid),
 export CSV (round-trip produk export→import, riwayat per item,
@@ -238,7 +281,10 @@ rentang/semua tanpa menyentuh produk & pengaturan, unduhan laporan CSV
 terstruktur + HTML), dan QRIS dinamis (vektor CRC16, validasi payload
 tolak CRC salah/bukan QRIS, konversi statis→dinamis nominal tertanam +
 buang tag tip + ganti nominal lama, nama merchant dari payload, encoder
-QR matriks acuan + format bit + SVG). Encoder QR juga diverifikasi di
+QR matriks acuan + format bit + SVG), dan mode LAN (parser --lan/--pin,
+login PIN benar/salah/batas percobaan, HTTP tanpa login ditolak 401,
+sesi cookie + logout, halaman /connect, checkout dua kasir bersamaan
+dan baris duplikat tidak oversell). Encoder QR juga diverifikasi di
 luar test suite: hasil render di-decode kembali persis (zxing-cpp) untuk
 payload QRIS 162–302 karakter dan satu payload per versi QR 1–20, dan
 matriks kapasitas penuh versi 4–20 identik dengan library segno.
@@ -262,7 +308,11 @@ matriks kapasitas penuh versi 4–20 identik dengan library segno.
   online)
 - Cetak struk ESC/POS langsung ke printer thermal Bluetooth/USB
   (senyap, tanpa dialog, auto-cutter)
-- Multi-user dengan role (owner vs kasir) + PIN
+- ~~HP + PC satu data (mode LAN)~~ (selesai — `python3 kasir.py --lan`,
+  login PIN, QR sambungan di `/connect`, checkout bersamaan anti-oversell)
+- Multi-user dengan role (owner vs kasir) + PIN per pengguna
+- Versi cloud multi-cabang (VPS + HTTPS + akun) untuk akses dari
+  luar jaringan toko
 - Split payment dan kasbon pelanggan
 - Barcode scanner kamera (HP)
 

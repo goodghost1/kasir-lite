@@ -4,15 +4,24 @@
 Python stdlib saja: http.server + sqlite3. Tanpa dependency, tanpa cloud,
 tanpa akun. Jalankan:  python3 kasir.py [--port 8765] [--db kasir.db]
 Lalu buka http://127.0.0.1:8765
+
+Mode LAN (HP + PC satu Wi-Fi, satu data):
+  python3 kasir.py --lan [--pin 123456]
+PIN dibuat acak dan ditampilkan di terminal bila --pin tidak diberikan.
 """
 import argparse
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import secrets
+import socket
 import sqlite3
 import threading
+import time
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -666,8 +675,13 @@ class DB:
                     " VALUES(?,?,?,?,?,?,?)", DEMO)
 
     def _conn(self):
-        c = sqlite3.connect(self.path)
+        # WAL + busy_timeout: beberapa kasir (HP/PC) bisa membaca bersamaan
+        # dan penulis menunggu giliran alih-alih langsung gagal "locked".
+        c = sqlite3.connect(self.path, timeout=10)
         c.row_factory = sqlite3.Row
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA busy_timeout=5000")
+        c.execute("PRAGMA synchronous=NORMAL")
         return c
 
     def produk_list(self, q=""):
@@ -802,16 +816,25 @@ class DB:
             raise ValueError("Keranjang kosong")
         if metode not in ("tunai", "qris", "kartu"):
             raise ValueError("Metode bayar tidak dikenal")
+        # Gabungkan baris produk yang sama dulu: dua baris qty 3+3 untuk
+        # stok 5 harus ditolak, bukan lolos cek satu-satu lalu oversell.
+        gabung = {}
+        for it in items:
+            qty = int(it["qty"])
+            if qty <= 0:
+                raise ValueError("Qty harus lebih dari 0")
+            pid = int(it["produk_id"])
+            gabung[pid] = gabung.get(pid, 0) + qty
         with self.lock, self._conn() as c:
+            # BEGIN IMMEDIATE mengambil kunci tulis sejak awal: checkout
+            # kasir lain menunggu, jadi cek stok + potong stok atomik.
+            c.execute("BEGIN IMMEDIATE")
             baris = []
-            for it in items:
+            for pid, qty in gabung.items():
                 p = c.execute("SELECT * FROM produk WHERE id=?",
-                              (int(it["produk_id"]),)).fetchone()
+                              (pid,)).fetchone()
                 if p is None:
                     raise ValueError("Produk tidak ditemukan")
-                qty = int(it["qty"])
-                if qty <= 0:
-                    raise ValueError("Qty harus lebih dari 0")
                 if qty > p["stok"]:
                     raise ValueError(f"Stok {p['nama']} tidak cukup (sisa {p['stok']})")
                 baris.append({"produk_id": p["id"], "nama": p["nama"],
@@ -833,8 +856,12 @@ class DB:
                 c.execute("INSERT INTO transaksi_item(transaksi_id,produk_id,nama,"
                           "harga,qty) VALUES(?,?,?,?,?)",
                           (tid, b["produk_id"], b["nama"], b["harga"], b["qty"]))
-                c.execute("UPDATE produk SET stok=stok-? WHERE id=?",
-                          (b["qty"], b["produk_id"]))
+                # Potong bersyarat sebagai pengaman terakhir anti-oversell.
+                cur2 = c.execute(
+                    "UPDATE produk SET stok=stok-? WHERE id=? AND stok>=?",
+                    (b["qty"], b["produk_id"], b["qty"]))
+                if cur2.rowcount != 1:
+                    raise ValueError(f"Stok {b['nama']} tidak cukup")
         toko = {k: v for k, v in self.pengaturan().items()
                 if not k.startswith("qris_")}
         return {"id": tid, "waktu": waktu, "items": baris, "metode": metode,
@@ -1224,7 +1251,11 @@ body.cetak-laporan #cetak{display:none!important}}
 <button data-tab="produk">Produk &amp; Stok</button>
 <button data-tab="laporan">Laporan</button>
 <button data-tab="riwayat">Riwayat</button>
-<button data-tab="pengaturan">Pengaturan</button></nav></header>
+<button data-tab="pengaturan">Pengaturan</button>
+<a href="/connect" style="color:#fff;border:2px solid #ffffff66;border-radius:10px;
+padding:10px 14px;text-decoration:none;display:inline-block">HP/PC</a>
+<form method="post" action="/logout" style="display:inline">
+<button type="submit">Keluar</button></form></nav></header>
 <main>
 <section id="tab-kasir"><div class="grid"><div>
 <input id="cari" placeholder="Cari nama / SKU / barcode…  ( / )" autofocus>
@@ -1690,7 +1721,144 @@ muatProduk().then(renderKeranjang);
 
 # ---------------------------------------------------------------- server
 
-def buat_handler(db):
+# ------------------------------------------------------------ mode LAN / PIN
+
+def ip_lan():
+    """IP LAN mesin ini (untuk dibuka dari HP satu Wi-Fi), atau None."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        # Tidak mengirim apa pun; hanya memilih antarmuka keluar.
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        return ip if ip and not ip.startswith("127.") else None
+    except OSError:
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+            return ip if ip and not ip.startswith("127.") else None
+        except OSError:
+            return None
+    finally:
+        s.close()
+
+
+class SesiPIN:
+    """Login PIN sederhana untuk mode LAN.
+
+    Mode LAN membuka data penjualan ke jaringan toko, jadi wajib PIN.
+    Sesi disimpan sebagai hash token (cookie HttpOnly), berlaku 12 jam.
+    Percobaan salah dibatasi 5x per 5 menit per alamat IP.
+    """
+
+    MAKS_GAGAL = 5
+    JENDELA_GAGAL = 300      # detik
+    UMUR_SESI = 12 * 3600    # detik
+
+    def __init__(self, pin):
+        self._pin = str(pin)
+        self._sesi = {}      # sha256(token) -> kedaluwarsa epoch
+        self._gagal = {}     # ip -> [epoch percobaan salah]
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _hash(token):
+        return hashlib.sha256(str(token).encode()).hexdigest()
+
+    def login(self, ip, pin):
+        """Return (status, token): status 'ok' | 'salah' | 'batas'."""
+        sekarang = time.time()
+        with self._lock:
+            gagal = [t for t in self._gagal.get(ip, [])
+                     if sekarang - t < self.JENDELA_GAGAL]
+            self._gagal[ip] = gagal
+            if len(gagal) >= self.MAKS_GAGAL:
+                return "batas", None
+            if not hmac.compare_digest(str(pin or ""), self._pin):
+                gagal.append(sekarang)
+                return "salah", None
+            self._gagal.pop(ip, None)
+            token = secrets.token_urlsafe(32)
+            self._sesi[self._hash(token)] = sekarang + self.UMUR_SESI
+            return "ok", token
+
+    def sah(self, token):
+        if not token:
+            return False
+        sekarang = time.time()
+        with self._lock:
+            kedaluwarsa = self._sesi.get(self._hash(token), 0)
+            if kedaluwarsa <= sekarang:
+                self._sesi.pop(self._hash(token), None)
+                return False
+            return True
+
+    def keluar(self, token):
+        with self._lock:
+            self._sesi.pop(self._hash(token or ""), None)
+
+
+def _halaman_login(pesan=""):
+    pesan_html = (f'<p style="color:#b00020;font-weight:700">{_esc_html(pesan)}</p>'
+                  if pesan else "")
+    return f"""<!doctype html><html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>kasir-lite — masuk</title></head>
+<body style="font-family:system-ui,sans-serif;background:#f4f6f4;margin:0;
+display:grid;place-items:center;min-height:100vh">
+<form method="post" action="/login" style="background:#fff;padding:28px;
+border-radius:16px;box-shadow:0 4px 24px #0002;width:min(92vw,340px)">
+<h1 style="margin:0 0 4px;color:#14632f">kasir-lite</h1>
+<p style="margin:0 0 16px;color:#555">Masukkan PIN kasir untuk perangkat ini.</p>
+{pesan_html}
+<label style="display:block;font-weight:700;margin-bottom:6px">PIN</label>
+<input name="pin" type="password" inputmode="numeric" autocomplete="current-password"
+autofocus required style="width:100%;box-sizing:border-box;font-size:22px;
+letter-spacing:4px;padding:12px;border:2px solid #ccc;border-radius:10px">
+<button type="submit" style="width:100%;margin-top:16px;padding:14px;border:0;
+border-radius:10px;background:#14632f;color:#fff;font-size:17px;font-weight:800">
+Masuk</button></form></body></html>"""
+
+
+def _halaman_connect(url_lan):
+    if url_lan:
+        isi = f"""<p>Buka alamat ini di browser HP yang tersambung ke
+Wi-Fi yang sama, lalu masukkan PIN kasir:</p>
+<p style="font-size:22px;font-weight:800;word-break:break-all">{_esc_html(url_lan)}</p>
+<div style="width:min(70vw,280px);margin:16px auto">{qr_ke_svg(url_lan, "Alamat kasir-lite")}</div>
+<p style="color:#555">Atau pindai QR di atas dengan kamera HP.
+Tidak perlu instal apa pun di HP.</p>"""
+    else:
+        isi = """<p>Server berjalan mode lokal saja (127.0.0.1), jadi HP
+belum bisa ikut membuka. Jalankan ulang di PC kasir dengan:</p>
+<p style="font-size:19px;font-weight:800">python3 kasir.py --lan</p>
+<p style="color:#555">Lalu buka halaman ini lagi untuk melihat alamat
+dan QR sambungan HP.</p>"""
+    return f"""<!doctype html><html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>kasir-lite — sambung HP/PC</title></head>
+<body style="font-family:system-ui,sans-serif;background:#f4f6f4;margin:0;
+display:grid;place-items:center;min-height:100vh">
+<main style="background:#fff;padding:28px;border-radius:16px;
+box-shadow:0 4px 24px #0002;width:min(92vw,420px);text-align:center">
+<h1 style="margin:0 0 8px;color:#14632f">Sambung HP / PC</h1>
+{isi}
+<p><a href="/">← Kembali ke kasir</a></p></main></body></html>"""
+
+
+def buat_parser():
+    ap = argparse.ArgumentParser(description="kasir-lite — POS offline UMKM")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--db", default=os.environ.get("KASIR_DB", "kasir.db"))
+    ap.add_argument("--lan", action="store_true",
+                    help="buka untuk HP/PC lain di Wi-Fi yang sama "
+                         "(wajib login PIN)")
+    ap.add_argument("--pin", default=os.environ.get("KASIR_PIN"),
+                    help="PIN login mode LAN (4-12 angka); bila kosong "
+                         "dibuat acak dan ditampilkan di terminal")
+    return ap
+
+
+def buat_handler(db, pin=None, url_lan=None):
+    penjaga = SesiPIN(pin) if pin else None
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -1728,10 +1896,51 @@ def buat_handler(db):
             self.end_headers()
             self.wfile.write(body)
 
+        def _html(self, teks, code=200, header_tambahan=()):
+            body = teks.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in header_tambahan:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _token_cookie(self):
+            for bagian in self.headers.get("Cookie", "").split(";"):
+                nama, _, nilai = bagian.strip().partition("=")
+                if nama == "kasir_sesi":
+                    return nilai
+            return ""
+
+        def _sudah_login(self):
+            return penjaga is None or penjaga.sah(self._token_cookie())
+
+        def _tolak_login(self, path):
+            if path.startswith("/api/"):
+                self._json({"error": "login PIN diperlukan"}, 401)
+            else:
+                self.send_response(303)
+                self.send_header("Location", "/login")
+                self.end_headers()
+
         def do_GET(self):
             u = urlparse(self.path)
             try:
-                if u.path == "/":
+                if penjaga is not None and u.path == "/login":
+                    if self._sudah_login():
+                        self.send_response(303)
+                        self.send_header("Location", "/")
+                        self.end_headers()
+                    else:
+                        self._html(_halaman_login())
+                    return
+                if not self._sudah_login():
+                    self._tolak_login(u.path)
+                    return
+                if u.path == "/connect":
+                    self._html(_halaman_connect(url_lan))
+                elif u.path == "/":
                     body = HTML.encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1806,7 +2015,66 @@ def buat_handler(db):
                 self._json({"error": str(e)}, 400)
 
         def do_POST(self):
+            path = urlparse(self.path).path
             try:
+                if path == "/login":
+                    if penjaga is None:
+                        self.send_response(303)
+                        self.send_header("Location", "/")
+                        self.end_headers()
+                        return
+                    if "json" in self.headers.get("Content-Type", ""):
+                        pin = str(self._body().get("pin", ""))
+                        sebagai_json = True
+                    else:
+                        n = int(self.headers.get("Content-Length", 0))
+                        form = parse_qs(self.rfile.read(n).decode())
+                        pin = form.get("pin", [""])[0]
+                        sebagai_json = False
+                    status, token = penjaga.login(self.client_address[0], pin)
+                    if status == "batas":
+                        pesan = ("Terlalu banyak PIN salah. "
+                                 "Tunggu 5 menit lalu coba lagi.")
+                        if sebagai_json:
+                            self._json({"error": pesan}, 429)
+                        else:
+                            self._html(_halaman_login(pesan), 429)
+                        return
+                    if status != "ok":
+                        if sebagai_json:
+                            self._json({"error": "PIN salah"}, 401)
+                        else:
+                            self._html(_halaman_login("PIN salah."), 401)
+                        return
+                    cookie = (f"kasir_sesi={token}; Path=/; HttpOnly; "
+                              f"SameSite=Lax; Max-Age={SesiPIN.UMUR_SESI}")
+                    if sebagai_json:
+                        body = json.dumps({"ok": True}).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Set-Cookie", cookie)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.send_response(303)
+                        self.send_header("Location", "/")
+                        self.send_header("Set-Cookie", cookie)
+                        self.end_headers()
+                    return
+                if path == "/logout":
+                    if penjaga is not None:
+                        penjaga.keluar(self._token_cookie())
+                    self.send_response(303)
+                    self.send_header("Location", "/login" if penjaga else "/")
+                    self.send_header(
+                        "Set-Cookie",
+                        "kasir_sesi=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+                    self.end_headers()
+                    return
+                if not self._sudah_login():
+                    self._tolak_login(path)
+                    return
                 if self.path == "/api/produk/import":
                     self._json(db.import_produk_csv(self._body_csv()))
                     return
@@ -1865,13 +2133,34 @@ def buat_handler(db):
     return H
 
 def main():
-    ap = argparse.ArgumentParser(description="kasir-lite — POS offline UMKM")
-    ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--db", default=os.environ.get("KASIR_DB", "kasir.db"))
-    a = ap.parse_args()
+    a = buat_parser().parse_args()
     db = DB(a.db)
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), buat_handler(db))
-    print(f"kasir-lite jalan di http://127.0.0.1:{a.port}  (db: {a.db})")
+    if not a.lan:
+        srv = ThreadingHTTPServer(("127.0.0.1", a.port), buat_handler(db))
+        print(f"kasir-lite jalan di http://127.0.0.1:{a.port}  (db: {a.db})", flush=True)
+        print("Mode lokal saja. Untuk HP+PC satu Wi-Fi: "
+              "python3 kasir.py --lan")
+        srv.serve_forever()
+        return
+    pin = str(a.pin) if a.pin else f"{secrets.randbelow(1_000_000):06d}"
+    if not (pin.isdigit() and 4 <= len(pin) <= 12):
+        raise SystemExit("--pin harus 4-12 angka")
+    ip = ip_lan()
+    url_lan = f"http://{ip}:{a.port}" if ip else None
+    srv = ThreadingHTTPServer(("0.0.0.0", a.port),
+                              buat_handler(db, pin=pin, url_lan=url_lan))
+    print(f"kasir-lite mode LAN  (db: {a.db})", flush=True)
+    print(f"  Di PC ini : http://127.0.0.1:{a.port}", flush=True)
+    if url_lan:
+        print(f"  Di HP/PC lain (Wi-Fi sama): {url_lan}", flush=True)
+        print(f"  Atau buka http://127.0.0.1:{a.port}/connect "
+              "lalu pindai QR-nya dari HP.")
+    else:
+        print("  IP LAN tidak terdeteksi; cek alamat IP PC ini lalu buka "
+              f"http://<ip-pc>:{a.port} dari HP satu Wi-Fi.")
+    print(f"  PIN login : {pin}", flush=True)
+    print("  Catatan: hanya jaringan Wi-Fi toko, bukan internet. "
+          "Jangan teruskan port ini ke internet.")
     srv.serve_forever()
 
 if __name__ == "__main__":

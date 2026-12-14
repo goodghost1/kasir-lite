@@ -4,7 +4,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from kasir import (DB, buat_qr_matrix, crc16_ccitt, export_laporan_csv,
+from kasir import (DB, SesiPIN, buat_handler, buat_parser, buat_qr_matrix,
+                   crc16_ccitt, export_laporan_csv,
                    export_laporan_html, export_produk_csv,
                    export_riwayat_csv, hitung_total, hitung_kembalian,
                    info_payload_qris, parse_csv_produk, parse_harga,
@@ -622,6 +623,134 @@ class TestEncoderQR(unittest.TestCase):
         self.assertIn('aria-label="QRIS Rp27.000"', svg)
         with self.assertRaises(ValueError):
             buat_qr_matrix("A" * 700)   # lewat kapasitas versi 20-M
+
+
+class TestModeLAN(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        os.unlink(self.tmp.name)
+        self.db = DB(self.tmp.name)
+
+    def tearDown(self):
+        for akhiran in ("", "-wal", "-shm"):
+            try:
+                os.unlink(self.tmp.name + akhiran)
+            except OSError:
+                pass
+
+    def test_parser_lan_dan_pin(self):
+        a = buat_parser().parse_args([])
+        self.assertFalse(a.lan)
+        a = buat_parser().parse_args(["--lan", "--pin", "123456"])
+        self.assertTrue(a.lan)
+        self.assertEqual(a.pin, "123456")
+
+    def test_sesi_pin_benar_salah_dan_batas(self):
+        s = SesiPIN("123456")
+        self.assertEqual(s.login("10.0.0.2", "000000")[0], "salah")
+        status, token = s.login("10.0.0.2", "123456")
+        self.assertEqual(status, "ok")
+        self.assertTrue(s.sah(token))
+        s.keluar(token)
+        self.assertFalse(s.sah(token))
+        for _ in range(SesiPIN.MAKS_GAGAL):
+            self.assertEqual(s.login("10.0.0.3", "000000")[0], "salah")
+        # Percobaan berikutnya dibatasi, bahkan PIN benar sekalipun.
+        self.assertEqual(s.login("10.0.0.3", "123456")[0], "batas")
+
+    def test_http_pin_menghalangi_dan_mengizinkan(self):
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+        from urllib.parse import urlencode
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            buat_handler(self.db, pin="123456",
+                         url_lan="http://192.168.1.10:8765"))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        def minta(method, path, body=None, headers=None):
+            k = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            k.request(method, path, body=body, headers=headers or {})
+            r = k.getresponse()
+            data = r.read().decode()
+            hasil = (r.status, dict(r.getheaders()), data)
+            k.close()
+            return hasil
+
+        try:
+            status, header, _ = minta("GET", "/")
+            self.assertEqual(status, 303)
+            self.assertEqual(header["Location"], "/login")
+            status, _, _ = minta("GET", "/api/produk")
+            self.assertEqual(status, 401)
+            status, _, _ = minta(
+                "POST", "/login", urlencode({"pin": "000000"}),
+                {"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(status, 401)
+            status, header, _ = minta(
+                "POST", "/login", urlencode({"pin": "123456"}),
+                {"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(status, 303)
+            cookie = header["Set-Cookie"].split(";")[0]
+            self.assertIn("HttpOnly", header["Set-Cookie"])
+            status, _, data = minta("GET", "/api/produk",
+                                    headers={"Cookie": cookie})
+            self.assertEqual(status, 200)
+            self.assertIn("Kopi Sachet", data)
+            status, _, data = minta("GET", "/connect",
+                                    headers={"Cookie": cookie})
+            self.assertEqual(status, 200)
+            self.assertIn("192.168.1.10:8765", data)
+            status, _, _ = minta("POST", "/logout",
+                                 headers={"Cookie": cookie})
+            self.assertEqual(status, 303)
+            status, _, _ = minta("GET", "/api/produk",
+                                 headers={"Cookie": cookie})
+            self.assertEqual(status, 401)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_checkout_bersamaan_tidak_oversell(self):
+        import threading
+        pid = self.db.produk_simpan({"nama": "Terakhir", "harga": 1000,
+                                     "stok": 5, "stok_min": 1})
+        # Dua objek DB = dua "kasir" tanpa lock bersama; yang menjaga
+        # hanya transaksi SQLite atomiknya.
+        kasir = [DB(self.tmp.name), DB(self.tmp.name)]
+        mulai = threading.Barrier(2)
+        hasil = []
+
+        def beli(db):
+            mulai.wait()
+            try:
+                db.checkout([{"produk_id": pid, "qty": 5}], "tunai", 5000)
+                hasil.append("ok")
+            except ValueError:
+                hasil.append("ditolak")
+
+        utas = [threading.Thread(target=beli, args=(db,)) for db in kasir]
+        for u in utas:
+            u.start()
+        for u in utas:
+            u.join()
+        self.assertEqual(sorted(hasil), ["ditolak", "ok"])
+        sisa = [p for p in self.db.produk_list("Terakhir")][0]["stok"]
+        self.assertEqual(sisa, 0)
+        self.assertEqual(len(self.db.riwayat()), 1)
+
+    def test_baris_duplikat_tidak_oversell(self):
+        pid = self.db.produk_simpan({"nama": "Duplikat", "harga": 1000,
+                                     "stok": 5, "stok_min": 1})
+        with self.assertRaises(ValueError):
+            self.db.checkout([{"produk_id": pid, "qty": 3},
+                              {"produk_id": pid, "qty": 3}], "tunai", 10000)
+        sisa = [p for p in self.db.produk_list("Duplikat")][0]["stok"]
+        self.assertEqual(sisa, 5)
 
 
 if __name__ == "__main__":
