@@ -6,7 +6,8 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from kasir import (DB, export_laporan_csv, export_produk_csv,
                    export_riwayat_csv, hitung_total, hitung_kembalian,
-                   parse_csv_produk, parse_harga, rupiah)
+                   parse_csv_produk, parse_harga, rupiah, teks_struk,
+                   validasi_qris_gambar)
 
 
 class TestLogika(unittest.TestCase):
@@ -245,6 +246,77 @@ class TestExportCSV(unittest.TestCase):
         self.assertEqual(d["kembalian"], 3000)
         self.assertEqual(d["items"][0]["nama"], "Kopi Sachet")
         self.assertIsNone(self.db.transaksi_detail(99999))
+
+
+class TestPengaturanToko(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        os.unlink(self.tmp.name)
+        self.db = DB(self.tmp.name)
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+
+    def test_bawaan_dan_simpan_persisten(self):
+        p = self.db.pengaturan()
+        self.assertEqual(p["nama_toko"], "Warung Saya")
+        self.assertEqual(p["qris_gambar"], "")
+        self.db.pengaturan_simpan({
+            "nama_toko": "Warung Bu Sari", "alamat": "Jl. Melati No. 8",
+            "telepon": "0812-3456-7890",
+            "catatan_struk": "Ditunggu lagi ya!"})
+        # Buka ulang database: pengaturan tetap ada (persisten di SQLite).
+        db2 = DB(self.tmp.name)
+        p2 = db2.pengaturan()
+        self.assertEqual(p2["nama_toko"], "Warung Bu Sari")
+        self.assertEqual(p2["alamat"], "Jl. Melati No. 8")
+        self.assertEqual(p2["telepon"], "0812-3456-7890")
+        self.assertEqual(p2["catatan_struk"], "Ditunggu lagi ya!")
+
+    def test_simpan_sebagian_tidak_menimpa_yang_lain(self):
+        self.db.pengaturan_simpan({"nama_toko": "Toko A",
+                                   "alamat": "Jl. Kenanga"})
+        self.db.pengaturan_simpan({"telepon": "0857-0000"})
+        p = self.db.pengaturan()
+        self.assertEqual((p["nama_toko"], p["alamat"], p["telepon"]),
+                         ("Toko A", "Jl. Kenanga", "0857-0000"))
+        with self.assertRaises(ValueError):
+            self.db.pengaturan_simpan({"nama_toko": "  "})
+
+    def test_qris_gambar_validasi(self):
+        png = "data:image/png;base64,iVBORw0KGgo="
+        self.assertEqual(validasi_qris_gambar(png), png)
+        self.assertEqual(validasi_qris_gambar(""), "")
+        for jahat in ("https://contoh.com/qr.png",
+                      "data:text/html;base64,PHNjcmlwdD4=",
+                      "data:image/svg+xml;base64,PHN2Zz4="):
+            with self.assertRaises(ValueError):
+                validasi_qris_gambar(jahat)
+        with self.assertRaises(ValueError):  # terlalu besar
+            validasi_qris_gambar("data:image/png;base64," + "A" * 3_000_001)
+        self.db.pengaturan_simpan({"qris_gambar": png})
+        self.assertEqual(self.db.pengaturan()["qris_gambar"], png)
+        self.db.pengaturan_simpan({"qris_gambar": ""})  # hapus
+        self.assertEqual(self.db.pengaturan()["qris_gambar"], "")
+
+    def test_struk_memuat_identitas_toko(self):
+        self.db.pengaturan_simpan({
+            "nama_toko": "Warung Bu Sari", "alamat": "Jl. Melati No. 8",
+            "telepon": "0812-3456-7890",
+            "catatan_struk": "Ditunggu lagi ya!"})
+        kopi = self.db.produk_list("kopi")[0]
+        r = self.db.checkout([{"produk_id": kopi["id"], "qty": 2}],
+                             "qris", 0)
+        self.assertEqual(r["toko"]["nama_toko"], "Warung Bu Sari")
+        self.assertNotIn("qris_gambar", r["toko"])
+        teks = teks_struk(r, r["toko"])
+        for wajib in ("Warung Bu Sari", "Jl. Melati No. 8",
+                      "0812-3456-7890", "Kopi Sachet", "Rp4.000",
+                      "Ditunggu lagi ya!"):
+            self.assertIn(wajib, teks)
+        d = self.db.transaksi_detail(r["id"])  # cetak ulang dari riwayat
+        self.assertEqual(d["toko"]["nama_toko"], "Warung Bu Sari")
 
 
 if __name__ == "__main__":

@@ -24,9 +24,12 @@ sekalipun.
   (shortcut `/`), keranjang dengan qty +/−, total besar selalu terlihat,
   tombol bayar besar (shortcut `F2`).
 - **Diskon % dan pajak %** opsional per transaksi.
-- **Pembayaran tunai / QRIS / kartu** (dicatat sebagai metode untuk
-  laporan; QRIS statis toko tetap dipakai seperti biasa — tidak ada
-  integrasi gateway dan tidak ada kredensial pembayaran di aplikasi ini).
+- **Pengaturan toko** — nama toko, alamat, telepon/WhatsApp, dan catatan
+  kaki struk bisa diubah di tab **Pengaturan**; muncul di kepala aplikasi
+  dan di struk (tersimpan di SQLite).
+- **Pembayaran tunai / QRIS / kartu** — QRIS statis toko bisa diupload di
+  tab Pengaturan dan ditampilkan besar saat checkout (lihat "QRIS" di
+  bawah). Tidak ada kredensial pembayaran di aplikasi ini.
 - **Kembalian otomatis** untuk pembayaran tunai.
 - **Stok otomatis** — terpotong tiap transaksi, kartu produk menandai
   stok menipis (kuning) dan habis (merah), checkout menolak qty melebihi
@@ -94,6 +97,45 @@ curl -X POST -H "Content-Type: text/csv" \
 # {"masuk": 3, "baru": 1, "diperbarui": 2, "dilewati": 0, "kesalahan": []}
 ```
 
+## Pengaturan toko & QRIS
+
+Tab **Pengaturan** berisi identitas toko (nama, alamat, telepon/WhatsApp,
+catatan kaki struk) dan gambar QRIS statis. Identitas toko tampil di
+kepala aplikasi dan tercetak di struk, termasuk cetak ulang dari riwayat.
+
+Ada dua cara mengintegrasikan QRIS ke aplikasi kasir:
+
+### a) QRIS statis — sudah jalan di kasir-lite (gratis, konfirmasi manual)
+
+1. Daftar jadi merchant QRIS di bank/e-wallet yang kamu pakai (DANA,
+   OVO, GoPay, BRI, BCA, Mandiri, dll — biasanya gratis lewat aplikasi
+   merchant-nya), lalu unduh gambar QR statis tokomu.
+2. Di kasir-lite buka tab **Pengaturan** → upload gambar QR itu
+   (PNG/JPG/WebP, maks sekitar 2 MB). Gambar tersimpan lokal di database.
+3. Saat pembeli bayar, pilih metode **QRIS** lalu tekan **BAYAR**: QR
+   toko tampil besar beserta nominal persisnya. Pembeli scan dan
+   memasukkan nominal sendiri, kasir memastikan uang masuk di aplikasi
+   merchant, lalu menekan **✓ Sudah dibayar** untuk menyelesaikan
+   transaksi.
+
+Kelebihan: gratis, tanpa akun gateway, tanpa API key. Kekurangan:
+nominal diisi pembeli (bisa salah ketik) dan konfirmasi manual oleh
+kasir. Biaya MDR QRIS dari penyedia (umumnya sekitar 0,7% untuk usaha
+kecil/menengah, usaha mikro lebih rendah) tetap berlaku sesuai ketentuan
+bank/e-wallet merchant-mu — itu urusanmu dengan penyedia, aplikasi ini
+tidak menyentuh uangnya.
+
+### b) QRIS dinamis via payment gateway — roadmap, belum dibuat
+
+Lewat payment gateway (Midtrans, Xendit, DOKU, dll) aplikasi bisa membuat
+QR per transaksi dengan nominal sudah tertanam, dan pembayaran
+terkonfirmasi otomatis lewat webhook — kasir tidak perlu cek manual.
+Syaratnya: akun merchant di gateway, API key (rahasia, jangan pernah
+ditaruh di kode/repo), server yang bisa menerima webhook dari internet,
+dan biaya MDR sekitar 0,7% per transaksi. Karena kasir-lite offline dan
+lokal, jalur ini butuh komponen online tambahan; belum diimplementasikan
+dan tidak kami pura-purakan sudah ada.
+
 ## Cetak struk
 
 Bisa, lewat dialog print browser:
@@ -131,11 +173,13 @@ memakai BOM UTF-8 supaya Excel membaca huruf Indonesia dengan benar.
 python3 -m unittest discover -s tests -v
 ```
 
-23 tes: logika total/diskon/pajak/kembalian, checkout memotong stok,
+27 tes: logika total/diskon/pajak/kembalian, checkout memotong stok,
 penolakan stok tidak cukup, CRUD produk, laporan harian, riwayat,
 import CSV (parsing harga/header, duplikat SKU/barcode, baris invalid),
-dan export CSV (round-trip produk export→import, riwayat per item,
-laporan, detail transaksi untuk cetak ulang struk).
+export CSV (round-trip produk export→import, riwayat per item,
+laporan, detail transaksi untuk cetak ulang struk), dan pengaturan toko
+(persisten, simpan sebagian, validasi gambar QRIS, struk memuat
+identitas toko).
 
 ## Roadmap
 
@@ -143,6 +187,11 @@ laporan, detail transaksi untuk cetak ulang struk).
 - ~~Import produk CSV~~ (selesai — upload/tempel CSV di halaman Produk)
 - ~~Export produk/laporan/riwayat CSV~~ (selesai — tombol unduh di tiap tab)
 - ~~Cetak struk thermal 58/80mm~~ (selesai lewat dialog print browser)
+- ~~Pengaturan toko + QRIS statis~~ (selesai — tab Pengaturan, QR tampil
+  besar saat checkout, konfirmasi manual "Sudah dibayar")
+- QRIS dinamis via payment gateway (Midtrans/Xendit/dll: nominal
+  tertanam, konfirmasi otomatis via webhook, butuh akun merchant +
+  API key + komponen online)
 - Cetak struk ESC/POS langsung ke printer thermal Bluetooth/USB
   (senyap, tanpa dialog, auto-cutter)
 - Multi-user dengan role (owner vs kasir) + PIN

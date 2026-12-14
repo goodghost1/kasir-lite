@@ -168,7 +168,63 @@ CREATE TABLE IF NOT EXISTS transaksi_item(
   transaksi_id INTEGER NOT NULL REFERENCES transaksi(id),
   produk_id INTEGER, nama TEXT NOT NULL,
   harga INTEGER NOT NULL, qty INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pengaturan(
+  kunci TEXT PRIMARY KEY, nilai TEXT NOT NULL DEFAULT '');
 """
+
+# Pengaturan toko bawaan; semua bisa diubah di tab Pengaturan.
+PENGATURAN_BAWAAN = {
+    "nama_toko": "Warung Saya",
+    "alamat": "",
+    "telepon": "",
+    "catatan_struk": "Terima kasih!",
+    # Gambar QRIS statis milik merchant sendiri, disimpan sebagai data URL
+    # (data:image/png;base64,...). Kosong = belum dipasang.
+    "qris_gambar": "",
+}
+
+_QRIS_RE = re.compile(
+    r"^data:image/(png|jpe?g|webp);base64,[A-Za-z0-9+/=\s]+$")
+_QRIS_MAKS = 3_000_000  # karakter data URL (~2,2 MB gambar)
+
+def validasi_qris_gambar(s):
+    """Gambar QRIS harus data URL gambar (png/jpg/webp), bukan URL luar."""
+    s = (s or "").strip()
+    if not s:
+        return ""
+    if len(s) > _QRIS_MAKS:
+        raise ValueError("Gambar QRIS terlalu besar (maks sekitar 2 MB); "
+                         "perkecil dulu gambarnya")
+    if not _QRIS_RE.match(s):
+        raise ValueError("Gambar QRIS harus file gambar PNG/JPG/WebP")
+    return s
+
+def teks_struk(t, toko):
+    """Struk teks polos (lebar 32) dengan identitas toko di kepala/kaki."""
+    garis = "-" * 32
+    baris = [toko.get("nama_toko") or "Warung Saya"]
+    if toko.get("alamat"):
+        baris.append(toko["alamat"])
+    if toko.get("telepon"):
+        baris.append("Telp/WA: " + toko["telepon"])
+    baris += [f"Struk #{t['id']} · {t['metode'].upper()}",
+              (t.get("waktu") or "").replace("T", " "), garis]
+    for i in t["items"]:
+        baris.append(i["nama"])
+        baris.append(f"  {i['qty']} x {rupiah(i['harga'])}"
+                     f"  {rupiah(i['qty'] * i['harga'])}")
+    baris.append(garis)
+    baris.append(f"Subtotal  {rupiah(t['subtotal'])}")
+    if t.get("diskon"):
+        baris.append(f"Diskon    -{rupiah(t['diskon'])}")
+    if t.get("pajak"):
+        baris.append(f"Pajak     {rupiah(t['pajak'])}")
+    baris += [f"Total     {rupiah(t['total'])}",
+              f"Dibayar   {rupiah(t['dibayar'])}",
+              f"Kembalian {rupiah(t['kembalian'])}", garis]
+    if toko.get("catatan_struk"):
+        baris.append(toko["catatan_struk"])
+    return "\n".join(baris)
 
 DEMO = [
     ("Kopi Sachet", "KOP-001", "8991001", 2000, 48, 10, "Minuman"),
@@ -227,6 +283,38 @@ class DB:
     def produk_hapus(self, pid):
         with self.lock, self._conn() as c:
             c.execute("DELETE FROM produk WHERE id=?", (int(pid),))
+
+    def pengaturan(self):
+        """Pengaturan toko (nama/alamat/telepon/catatan/QRIS) + bawaan."""
+        hasil = dict(PENGATURAN_BAWAAN)
+        with self._conn() as c:
+            for r in c.execute("SELECT kunci,nilai FROM pengaturan"):
+                if r["kunci"] in hasil:
+                    hasil[r["kunci"]] = r["nilai"]
+        return hasil
+
+    def pengaturan_simpan(self, d):
+        """Simpan pengaturan toko; field yang tidak dikirim tidak berubah."""
+        sekarang = self.pengaturan()
+        baru = {}
+        if "nama_toko" in d:
+            nama = str(d["nama_toko"] or "").strip()
+            if not nama:
+                raise ValueError("Nama toko tidak boleh kosong")
+            baru["nama_toko"] = nama[:80]
+        for kunci, maks in (("alamat", 160), ("telepon", 40),
+                            ("catatan_struk", 160)):
+            if kunci in d:
+                baru[kunci] = str(d[kunci] or "").strip()[:maks]
+        if "qris_gambar" in d:
+            baru["qris_gambar"] = validasi_qris_gambar(d["qris_gambar"])
+        with self.lock, self._conn() as c:
+            c.executemany(
+                "INSERT INTO pengaturan(kunci,nilai) VALUES(?,?)"
+                " ON CONFLICT(kunci) DO UPDATE SET nilai=excluded.nilai",
+                list(baru.items()))
+        sekarang.update(baru)
+        return sekarang
 
     def import_produk_csv(self, teks):
         """Import produk dari teks CSV; return laporan dict.
@@ -319,8 +407,11 @@ class DB:
                           (tid, b["produk_id"], b["nama"], b["harga"], b["qty"]))
                 c.execute("UPDATE produk SET stok=stok-? WHERE id=?",
                           (b["qty"], b["produk_id"]))
+        toko = {k: v for k, v in self.pengaturan().items()
+                if k != "qris_gambar"}
         return {"id": tid, "waktu": waktu, "items": baris, "metode": metode,
-                "dibayar": int(dibayar), "kembalian": kembalian, **t}
+                "dibayar": int(dibayar), "kembalian": kembalian,
+                "toko": toko, **t}
 
     def riwayat(self, limit=50):
         with self._conn() as c:
@@ -366,6 +457,8 @@ class DB:
             d["items"] = [dict(x) for x in c.execute(
                 "SELECT nama,harga,qty FROM transaksi_item WHERE transaksi_id=?",
                 (r["id"],)).fetchall()]
+        d["toko"] = {k: v for k, v in self.pengaturan().items()
+                     if k != "qris_gambar"}
         return d
 
 # ------------------------------------------------------------ export CSV
@@ -453,14 +546,26 @@ border-radius:12px;padding:10px;margin:10px 0}
 #struk .kanan{float:right}
 .unduh{display:inline-block;margin:6px 8px 6px 0;padding:12px 18px;border:2px solid #14632f;
 border-radius:12px;color:#14632f;font-weight:700;text-decoration:none;background:#fff;min-height:48px}
-@media print{body{background:#fff}header,main>*{display:none!important}
+#qris-modal{position:fixed;inset:0;background:#000a;display:flex;
+align-items:center;justify-content:center;z-index:50;padding:14px}
+#qris-modal[hidden]{display:none}
+#qris-kotak{background:#fff;border-radius:18px;padding:20px;max-width:420px;
+width:100%;text-align:center;max-height:94vh;overflow:auto}
+#qris-kotak img{width:min(320px,80vw);height:auto;border:2px solid #dbe5dc;
+border-radius:12px}
+#qris-jumlah{font-size:34px;font-weight:900;margin:8px 0}
+.batal{width:100%;min-height:52px;font-size:17px;background:#fff;color:#b00020;
+border:2px solid #b00020;border-radius:14px;cursor:pointer;margin-top:8px}
+@media print{body{background:#fff}header,main>*,#qris-modal{display:none!important}
 #cetak{display:block!important}@page{margin:0}}
 </style></head><body>
-<header><b>kasir-lite</b><nav>
+<header><div><b id="nama-toko-header">kasir-lite</b>
+<div id="info-toko-header" style="font-size:13px;opacity:.85"></div></div><nav>
 <button data-tab="kasir" class="aktif">Kasir</button>
 <button data-tab="produk">Produk &amp; Stok</button>
 <button data-tab="laporan">Laporan</button>
-<button data-tab="riwayat">Riwayat</button></nav></header>
+<button data-tab="riwayat">Riwayat</button>
+<button data-tab="pengaturan">Pengaturan</button></nav></header>
 <main>
 <section id="tab-kasir"><div class="grid"><div>
 <input id="cari" placeholder="Cari nama / SKU / barcode…  ( / )" autofocus>
@@ -509,10 +614,50 @@ sudah ada di-update stok + harganya, bukan dobel. Contoh:
 <section id="tab-riwayat" hidden>
 <a class="unduh" href="/api/export/riwayat.csv" download>⬇ Export riwayat transaksi (CSV)</a>
 <table id="tabel-riwayat"></table></section>
+<section id="tab-pengaturan" hidden>
+<div class="panel"><h2>Pengaturan toko</h2>
+<p class="kecil">Nama dan info ini muncul di kepala aplikasi dan di struk.</p>
+<label class="kecil">Nama toko</label>
+<input id="s-nama" placeholder="cth. Warung Bu Sari">
+<label class="kecil">Alamat</label>
+<input id="s-alamat" placeholder="cth. Jl. Melati No. 8, RT 03">
+<label class="kecil">Telepon / WhatsApp</label>
+<input id="s-telepon" placeholder="cth. 0812-3456-7890">
+<label class="kecil">Catatan kaki struk</label>
+<input id="s-catatan" placeholder="cth. Terima kasih, ditunggu lagi!">
+<button class="utama" id="simpan-pengaturan">Simpan pengaturan</button>
+<div id="pesan-pengaturan"></div></div>
+<div class="panel" style="margin-top:12px"><h2>QRIS statis toko</h2>
+<p class="kecil">Upload gambar QRIS statis milik tokomu sendiri (dari aplikasi
+merchant bank/e-wallet: DANA, OVO, GoPay, BRI, BCA, dll). Saat pembeli bayar
+pakai QRIS, gambar ini ditampilkan besar beserta nominalnya; pembeli scan dan
+memasukkan nominal, lalu kasir menekan <b>Sudah dibayar</b> setelah memastikan
+uang masuk di aplikasi merchant. Ini QRIS statis: gratis, tanpa gateway,
+konfirmasi manual. QRIS dinamis (nominal otomatis + konfirmasi otomatis)
+butuh payment gateway dan ada di roadmap.</p>
+<input id="s-qris-file" type="file" accept="image/png,image/jpeg,image/webp">
+<div style="text-align:center;margin:10px 0">
+<img id="s-qris-preview" alt="QRIS toko" hidden
+ style="width:min(280px,75vw);border:2px solid #dbe5dc;border-radius:12px">
+<p class="kecil" id="s-qris-kosong">Belum ada gambar QRIS terpasang.</p></div>
+<button class="batal" id="hapus-qris" hidden>Hapus gambar QRIS</button>
+</div></section>
 <div id="cetak" hidden></div>
-</main><script>
+</main>
+<div id="qris-modal" hidden><div id="qris-kotak">
+<h2 style="margin:0">Bayar pakai QRIS</h2>
+<p class="kecil">Minta pembeli scan QR ini dan masukkan nominal persis:</p>
+<div id="qris-jumlah">Rp0</div>
+<img id="qris-gambar-besar" alt="QRIS toko" hidden>
+<p class="peringatan" id="qris-belum" hidden>Gambar QRIS belum dipasang.
+Pasang dulu di tab <b>Pengaturan</b>, atau pembeli scan QRIS cetak di meja
+kasir seperti biasa lalu tekan Sudah dibayar.</p>
+<p class="kecil">Cek uang masuk di aplikasi merchant, baru tekan:</p>
+<button class="utama" id="qris-sudah">✓ Sudah dibayar</button>
+<button class="batal" id="qris-batal">Batal</button>
+</div></div><script>
 const rp=n=>"Rp"+n.toLocaleString("id-ID");
-let produk=[],keranjang={},metode="tunai";
+let produk=[],keranjang={},metode="tunai",pengaturan={};
 const $=id=>document.getElementById(id);
 async function api(path,opt){const r=await fetch(path,opt);const d=await r.json();
  if(!r.ok)throw new Error(d.error||r.status);return d}
@@ -552,7 +697,7 @@ $("cari").addEventListener("input",muatProduk);
 document.querySelectorAll(".bayar button").forEach(b=>b.onclick=()=>{
  metode=b.dataset.m;document.querySelectorAll(".bayar button").forEach(x=>
  x.classList.toggle("pilih",x===b));renderKeranjang()});
-$("checkout").onclick=async()=>{try{const t=hitung();
+async function prosesCheckout(){try{const t=hitung();
  const hasil=await api("/api/checkout",{method:"POST",headers:{"Content-Type":"application/json"},
  body:JSON.stringify({items:Object.entries(keranjang).map(([id,q])=>({produk_id:+id,qty:q})),
  metode,dibayar:+$("dibayar").value||t.total,
@@ -561,14 +706,27 @@ $("checkout").onclick=async()=>{try{const t=hitung();
  $("pesan").innerHTML=`<div class="peringatan">Transaksi #${hasil.id} berhasil. `+
   (hasil.kembalian?`Kembalian <b>${rp(hasil.kembalian)}</b>. `:"")+
   `<button onclick="cetakStruk(${hasil.id})">Cetak struk</button></div>`;
- window._struk=hasil}catch(e){$("pesan").innerHTML=`<div class="peringatan">${e.message}</div>`}};
+ window._struk=hasil}catch(e){$("pesan").innerHTML=`<div class="peringatan">${e.message}</div>`}}
+$("checkout").onclick=()=>{if(metode!=="qris"){prosesCheckout();return}
+ // QRIS statis: tampilkan QR toko besar + nominal, konfirmasi manual.
+ $("qris-jumlah").textContent=rp(hitung().total);
+ const ada=!!pengaturan.qris_gambar;
+ $("qris-gambar-besar").hidden=!ada;$("qris-belum").hidden=ada;
+ if(ada)$("qris-gambar-besar").src=pengaturan.qris_gambar;
+ $("qris-modal").hidden=false};
+$("qris-sudah").onclick=()=>{$("qris-modal").hidden=true;prosesCheckout()};
+$("qris-batal").onclick=()=>{$("qris-modal").hidden=true};
 const escAwal=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 $("lebar-struk").value=localStorage.getItem("lebar-struk")||"58";
 $("lebar-struk").addEventListener("change",e=>
  localStorage.setItem("lebar-struk",e.target.value));
 function renderStruk(s){const lebar=$("lebar-struk").value;
+ const toko=s.toko||pengaturan||{};
  $("cetak").innerHTML=`<div id="struk" class="lebar-${lebar}">`+
- `<center><b>kasir-lite</b><br>Struk #${s.id} · ${s.metode.toUpperCase()}<br>`+
+ `<center><b>${escAwal(toko.nama_toko||"Warung Saya")}</b><br>`+
+ (toko.alamat?escAwal(toko.alamat)+"<br>":"")+
+ (toko.telepon?"Telp/WA: "+escAwal(toko.telepon)+"<br>":"")+
+ `Struk #${s.id} · ${s.metode.toUpperCase()}<br>`+
  `${(s.waktu||"").replace("T"," ")}</center><hr>`+
  s.items.map(i=>`${escAwal(i.nama)}<br>${i.qty} x ${rp(i.harga)}`+
   `<span class="kanan">${rp(i.qty*i.harga)}</span><br>`).join("")+
@@ -578,7 +736,7 @@ function renderStruk(s){const lebar=$("lebar-struk").value;
  `<b>Total<span class="kanan">${rp(s.total)}</span></b><br>`+
  `Dibayar<span class="kanan">${rp(s.dibayar)}</span><br>`+
  `Kembalian<span class="kanan">${rp(s.kembalian)}</span>`+
- `<hr><center>Terima kasih!</center></div>`;
+ `<hr><center>${escAwal(toko.catatan_struk||"Terima kasih!")}</center></div>`;
  window.print()}
 async function cetakStruk(id){try{
  const s=(window._struk&&window._struk.id===id)?window._struk
@@ -634,14 +792,45 @@ async function muatRiwayat(){const r=await api("/api/riwayat");
  <td>${t.items.map(i=>`${esc(i.nama)} x${i.qty}`).join(", ")}</td>
  <td>${t.metode.toUpperCase()}</td><td><b>${rp(t.total)}</b></td>
  <td><button onclick="cetakStruk(${t.id})">Cetak ulang</button></td></tr>`).join("")}
+function tampilPengaturan(){const p=pengaturan;
+ $("nama-toko-header").textContent=p.nama_toko||"kasir-lite";
+ $("info-toko-header").textContent=[p.alamat,p.telepon].filter(Boolean).join(" · ");
+ $("s-nama").value=p.nama_toko||"";$("s-alamat").value=p.alamat||"";
+ $("s-telepon").value=p.telepon||"";$("s-catatan").value=p.catatan_struk||"";
+ const ada=!!p.qris_gambar;
+ $("s-qris-preview").hidden=!ada;$("s-qris-kosong").hidden=ada;
+ $("hapus-qris").hidden=!ada;
+ if(ada)$("s-qris-preview").src=p.qris_gambar}
+async function muatPengaturan(){pengaturan=await api("/api/pengaturan");
+ tampilPengaturan()}
+async function simpanPengaturan(d){pengaturan=await api("/api/pengaturan",
+ {method:"POST",headers:{"Content-Type":"application/json"},
+ body:JSON.stringify(d)});tampilPengaturan()}
+$("simpan-pengaturan").onclick=async()=>{try{
+ await simpanPengaturan({nama_toko:$("s-nama").value,alamat:$("s-alamat").value,
+  telepon:$("s-telepon").value,catatan_struk:$("s-catatan").value});
+ $("pesan-pengaturan").innerHTML='<div class="peringatan">Pengaturan tersimpan.</div>'}
+ catch(e){$("pesan-pengaturan").innerHTML=
+  `<div class="peringatan">${esc(e.message)}</div>`}};
+$("s-qris-file").addEventListener("change",e=>{const f=e.target.files[0];
+ if(!f)return;const r=new FileReader();
+ r.onload=async()=>{try{await simpanPengaturan({qris_gambar:r.result});
+  $("pesan-pengaturan").innerHTML=
+   '<div class="peringatan">Gambar QRIS terpasang.</div>'}
+  catch(err){$("pesan-pengaturan").innerHTML=
+   `<div class="peringatan">${esc(err.message)}</div>`}};
+ r.readAsDataURL(f)});
+$("hapus-qris").onclick=async()=>{if(!confirm("Hapus gambar QRIS?"))return;
+ await simpanPengaturan({qris_gambar:""})};
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
  document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("aktif",x===b));
- ["kasir","produk","laporan","riwayat"].forEach(t=>$("tab-"+t).hidden=t!==b.dataset.tab);
+ ["kasir","produk","laporan","riwayat","pengaturan"].forEach(t=>$("tab-"+t).hidden=t!==b.dataset.tab);
  if(b.dataset.tab==="laporan")muatLaporan();if(b.dataset.tab==="riwayat")muatRiwayat();
  if(b.dataset.tab==="produk")muatProduk()});
 document.addEventListener("keydown",e=>{
  if(e.key==="/"&&document.activeElement.tagName!=="INPUT"){e.preventDefault();$("cari").focus()}
  if(e.key==="F2"){e.preventDefault();$("checkout").click()}});
+muatPengaturan().catch(()=>{});
 muatProduk().then(renderKeranjang);
 </script></body></html>"""
 
@@ -698,6 +887,8 @@ def buat_handler(db):
                 elif u.path == "/api/produk":
                     q = parse_qs(u.query).get("q", [""])[0]
                     self._json(db.produk_list(q))
+                elif u.path == "/api/pengaturan":
+                    self._json(db.pengaturan())
                 elif u.path == "/api/riwayat":
                     self._json(db.riwayat())
                 elif u.path == "/api/laporan":
@@ -742,6 +933,8 @@ def buat_handler(db):
                 elif self.path == "/api/produk/hapus":
                     db.produk_hapus(d["id"])
                     self._json({"ok": True})
+                elif self.path == "/api/pengaturan":
+                    self._json(db.pengaturan_simpan(d))
                 else:
                     self._json({"error": "tidak ditemukan"}, 404)
             except (ValueError, KeyError) as e:
