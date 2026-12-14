@@ -181,6 +181,9 @@ PENGATURAN_BAWAAN = {
     # Gambar QRIS statis milik merchant sendiri, disimpan sebagai data URL
     # (data:image/png;base64,...). Kosong = belum dipasang.
     "qris_gambar": "",
+    # Payload EMV QRIS statis (teks hasil decode QR merchant). Bila terisi,
+    # checkout membuat QR dinamis dengan nominal tertanam dari payload ini.
+    "qris_payload": "",
 }
 
 _QRIS_RE = re.compile(
@@ -198,6 +201,418 @@ def validasi_qris_gambar(s):
     if not _QRIS_RE.match(s):
         raise ValueError("Gambar QRIS harus file gambar PNG/JPG/WebP")
     return s
+
+# ------------------------------------------- QRIS: payload EMV statis->dinamis
+#
+# QRIS memakai format EMVCo Merchant-Presented: rangkaian TLV
+# (tag 2 digit, panjang 2 digit, nilai), diakhiri tag 63 berisi CRC16.
+# QR statis merchant bisa diubah jadi dinamis secara lokal: tag 01
+# (point of initiation) "11" -> "12", nominal ditanam di tag 54, tag tip
+# (55/56/57) dibuang, CRC dihitung ulang. Ini bukan payment gateway:
+# tidak ada konfirmasi otomatis, kasir tetap memastikan uang masuk di
+# aplikasi merchant lalu menekan "Sudah dibayar".
+
+def crc16_ccitt(data):
+    """CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) atas str/bytes."""
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 \
+                else (crc << 1) & 0xFFFF
+    return crc
+
+def parse_payload_qris(payload):
+    """Parse payload EMV jadi [(tag, nilai), ...] berurutan.
+
+    Hanya memeriksa struktur TLV; validasi QRIS+CRC di
+    validasi_qris_payload. ValueError bila struktur rusak.
+    """
+    s = re.sub(r"[\r\n\t]+", "", str(payload or "")).strip()
+    hasil, i = [], 0
+    while i < len(s):
+        if i + 4 > len(s) or not s[i:i + 4].isdigit():
+            raise ValueError("Payload QRIS rusak: format tag/panjang "
+                             "tidak valid di posisi " + str(i))
+        tag, panjang = s[i:i + 2], int(s[i + 2:i + 4])
+        nilai = s[i + 4:i + 4 + panjang]
+        if len(nilai) != panjang:
+            raise ValueError(f"Payload QRIS rusak: nilai tag {tag} "
+                             "terpotong")
+        hasil.append((tag, nilai))
+        i += 4 + panjang
+    if not hasil:
+        raise ValueError("Payload QRIS kosong")
+    return hasil
+
+def validasi_qris_payload(s):
+    """Validasi payload QRIS statis; return payload bersih (tanpa spasi).
+
+    Kosong = "" (menghapus). Selain itu wajib: struktur TLV utuh, tag 00
+    ="01", ada template merchant account (tag 26-51), diakhiri tag 63
+    dengan CRC16 yang cocok.
+    """
+    s = re.sub(r"[\r\n\t]+", "", str(s or "")).strip()
+    if not s:
+        return ""
+    if len(s) > 1000:
+        raise ValueError("Payload QRIS terlalu panjang (maks 1000 karakter)")
+    tags = parse_payload_qris(s)
+    peta = {}
+    for tag, nilai in tags:
+        peta.setdefault(tag, nilai)
+    if peta.get("00") != "01":
+        raise ValueError("Bukan payload QRIS: tag 00 harus \"01\" "
+                         "(payload format indicator)")
+    if not any(26 <= int(tag) <= 51 for tag, _ in tags):
+        raise ValueError("Bukan payload QRIS: template merchant account "
+                         "(tag 26-51) tidak ditemukan")
+    if tags[-1][0] != "63" or len(tags[-1][1]) != 4:
+        raise ValueError("Payload QRIS rusak: harus diakhiri tag 63 (CRC)")
+    crc_tertera = tags[-1][1].upper()
+    crc_hitung = f"{crc16_ccitt(s[:-4]):04X}"
+    if crc_tertera != crc_hitung:
+        raise ValueError("CRC payload QRIS tidak cocok "
+                         f"(tertera {crc_tertera}, terhitung {crc_hitung}); "
+                         "periksa lagi hasil salin/decode QR-nya")
+    return s
+
+def info_payload_qris(payload):
+    """Nama merchant (tag 59) + kota (tag 60) dari payload, untuk pratinjau."""
+    peta = dict(parse_payload_qris(validasi_qris_payload(payload)))
+    return {"nama_merchant": peta.get("59", ""), "kota": peta.get("60", "")}
+
+def qris_dinamis(payload, nominal):
+    """Payload QRIS statis + nominal rupiah (int > 0) -> payload dinamis.
+
+    Tag 01 menjadi "12", tag 54 diisi/diganti str(nominal) tanpa desimal,
+    tag tip 55/56/57 dibuang, urutan tag lain dipertahankan, CRC baru.
+    """
+    if isinstance(nominal, bool) or not isinstance(nominal, int) \
+            or nominal <= 0:
+        raise ValueError("Nominal QRIS harus bilangan bulat lebih dari 0")
+    tags = parse_payload_qris(validasi_qris_payload(payload))
+    baru, ada_01, ada_54 = [], False, False
+    for tag, nilai in tags:
+        if tag == "63" or tag in ("55", "56", "57"):
+            continue
+        if tag == "01":
+            nilai, ada_01 = "12", True
+        elif tag == "54":
+            nilai, ada_54 = str(nominal), True
+        baru.append((tag, nilai))
+    if not ada_01:  # sisipkan sesudah tag 00
+        baru.insert(1, ("01", "12"))
+    if not ada_54:  # sisipkan sebelum tag 58 (negara) dst, atau di akhir
+        pos = next((i for i, (tag, _) in enumerate(baru)
+                    if tag in ("58", "59", "60", "61", "62")), len(baru))
+        baru.insert(pos, ("54", str(nominal)))
+    badan = "".join(f"{tag}{len(nilai):02d}{nilai}" for tag, nilai in baru)
+    badan += "6304"
+    return badan + f"{crc16_ccitt(badan):04X}"
+
+# ------------------------------------------- QR encoder murni (stdlib saja)
+#
+# Mode byte, level koreksi error M, versi 1-20 dipilih otomatis (payload
+# QRIS dinamis umumnya 200-300 karakter -> versi 11-13). Mask dipilih
+# dengan aturan penalti spesifikasi QR. Tabel ECC di bawah adalah tabel
+# standar QR untuk level M: (codeword ECC per blok, jumlah blok).
+
+_QR_ECC_M = {  # versi: (ecc per blok, jumlah blok)
+    1: (10, 1), 2: (16, 1), 3: (26, 1), 4: (18, 2), 5: (24, 2),
+    6: (16, 4), 7: (18, 4), 8: (22, 4), 9: (22, 5), 10: (26, 5),
+    11: (30, 5), 12: (22, 8), 13: (22, 9), 14: (24, 9), 15: (24, 10),
+    16: (28, 10), 17: (28, 11), 18: (26, 13), 19: (26, 14), 20: (26, 16),
+}
+_QR_VERSI_MAKS = max(_QR_ECC_M)
+
+# GF(256) dengan polinomial primitif 0x11D, untuk Reed-Solomon.
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    _GF_EXP[_i] = _x
+    _GF_LOG[_x] = _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11D
+for _i in range(255, 512):
+    _GF_EXP[_i] = _GF_EXP[_i - 255]
+
+def _gf_kali(a, b):
+    return 0 if a == 0 or b == 0 else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+def _rs_sisa(data, derajat):
+    """Sisa Reed-Solomon (ECC) dari data sepanjang `derajat` codeword."""
+    pembagi = [0] * (derajat - 1) + [1]  # koefisien generator, pangkat naik
+    akar = 1
+    for _ in range(derajat):
+        for j in range(len(pembagi)):
+            pembagi[j] = _gf_kali(pembagi[j], akar)
+            if j + 1 < len(pembagi):
+                pembagi[j] ^= pembagi[j + 1]
+        akar = _gf_kali(akar, 0x02)
+    sisa = [0] * derajat
+    for b in data:
+        faktor = b ^ sisa.pop(0)
+        sisa.append(0)
+        for i in range(derajat):
+            sisa[i] ^= _gf_kali(pembagi[i], faktor)
+    return sisa
+
+def _qr_modul_mentah(versi):
+    """Jumlah modul data mentah (bit) pada versi ini."""
+    hasil = (16 * versi + 128) * versi + 64
+    if versi >= 2:
+        n_align = versi // 7 + 2
+        hasil -= (25 * n_align - 10) * n_align - 55
+        if versi >= 7:
+            hasil -= 36
+    return hasil
+
+def _qr_kapasitas_data(versi):
+    """Jumlah codeword data (bukan ECC) level M pada versi ini."""
+    ecc_per_blok, n_blok = _QR_ECC_M[versi]
+    return _qr_modul_mentah(versi) // 8 - ecc_per_blok * n_blok
+
+def _qr_codewords(data, versi):
+    """Byte data -> codeword data+ECC terinterleave siap ditempatkan."""
+    kapasitas = _qr_kapasitas_data(versi)
+    bit = []
+    def tambah(nilai, panjang):
+        bit.extend((nilai >> (panjang - 1 - i)) & 1 for i in range(panjang))
+    tambah(0b0100, 4)                       # mode byte
+    tambah(len(data), 8 if versi <= 9 else 16)
+    for b in data:
+        tambah(b, 8)
+    tambah(0, min(4, kapasitas * 8 - len(bit)))          # terminator
+    tambah(0, (-len(bit)) % 8)                            # ke batas byte
+    pad = (0xEC, 0x11)
+    i = 0
+    while len(bit) < kapasitas * 8:
+        tambah(pad[i % 2], 8)
+        i += 1
+    codeword = [int("".join(map(str, bit[j:j + 8])), 2)
+                for j in range(0, len(bit), 8)]
+    ecc_per_blok, n_blok = _QR_ECC_M[versi]
+    total = _qr_modul_mentah(versi) // 8
+    n_pendek = n_blok - total % n_blok
+    panjang_pendek = total // n_blok
+    blok, k = [], 0
+    for i in range(n_blok):
+        n_data = panjang_pendek - ecc_per_blok + (0 if i < n_pendek else 1)
+        isi = codeword[k:k + n_data]
+        k += n_data
+        blok.append((isi, _rs_sisa(isi, ecc_per_blok)))
+    hasil = []
+    for i in range(max(len(b[0]) for b in blok)):
+        hasil.extend(b[0][i] for b in blok if i < len(b[0]))
+    for i in range(ecc_per_blok):
+        hasil.extend(b[1][i] for b in blok)
+    return hasil
+
+def _qr_posisi_alignment(versi):
+    if versi == 1:
+        return []
+    n = versi // 7 + 2
+    langkah = (versi * 4 + n * 2 + 1) // (n * 2 - 2) * 2
+    posisi, p = [6], versi * 4 + 10
+    for _ in range(n - 1):
+        posisi.insert(1, p)
+        p -= langkah
+    return posisi
+
+def _qr_format_bit(mask):
+    """15 bit format info untuk level M (bit level = 00) + mask."""
+    data = mask  # (level M = 0b00) << 3 | mask
+    sisa = data
+    for _ in range(10):
+        sisa = (sisa << 1) ^ ((sisa >> 9) * 0x537)
+    return ((data << 10) | sisa) ^ 0x5412
+
+def _qr_penalti(m):
+    """Skor penalti spesifikasi QR (makin kecil makin baik)."""
+    ukuran, skor = len(m), 0
+    garis = m + [list(kolom) for kolom in zip(*m)]
+    for g in garis:  # aturan 1: run >= 5 sewarna + aturan 3: pola finder
+        run, warna = 1, g[0]
+        for sel in g[1:]:
+            if sel == warna:
+                run += 1
+            else:
+                if run >= 5:
+                    skor += run - 2  # 3 + (run - 5)
+                run, warna = 1, sel
+        if run >= 5:
+            skor += run - 2
+        teks = "".join("1" if sel else "0" for sel in g)
+        for pola in ("10111010000", "00001011101"):
+            awal = 0
+            while True:
+                idx = teks.find(pola, awal)
+                if idx < 0:
+                    break
+                skor += 40
+                awal = idx + 1
+    for y in range(ukuran - 1):  # aturan 2: blok 2x2 sewarna
+        for x in range(ukuran - 1):
+            if m[y][x] == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]:
+                skor += 3
+    gelap = sum(sum(baris) for baris in m)  # aturan 4: proporsi gelap
+    total = ukuran * ukuran
+    k = (abs(gelap * 20 - total * 10) + total - 1) // total - 1
+    return skor + max(k, 0) * 10
+
+def buat_qr_matrix(teks):
+    """Teks -> matriks QR [[bool]] (True = modul gelap), tanpa quiet zone.
+
+    Mode byte UTF-8, ECC level M, versi 1-20 otomatis, mask terbaik
+    menurut penalti. ValueError bila teks terlalu panjang.
+    """
+    data = teks.encode("utf-8") if isinstance(teks, str) else bytes(teks)
+    versi = next((v for v in range(1, _QR_VERSI_MAKS + 1)
+                  if 4 + (8 if v <= 9 else 16) + len(data) * 8
+                  <= _qr_kapasitas_data(v) * 8), None)
+    if versi is None:
+        raise ValueError("Teks terlalu panjang untuk QR "
+                         f"(maks {_qr_kapasitas_data(_QR_VERSI_MAKS) - 2} "
+                         "byte pada versi 20 level M)")
+    ukuran = versi * 4 + 17
+    modul = [[False] * ukuran for _ in range(ukuran)]
+    fungsi = [[False] * ukuran for _ in range(ukuran)]
+
+    def pasang(x, y, gelap):
+        if 0 <= x < ukuran and 0 <= y < ukuran:
+            modul[y][x] = gelap
+            fungsi[y][x] = True
+
+    for i in range(ukuran):  # pola timing
+        pasang(6, i, i % 2 == 0)
+        pasang(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (ukuran - 4, 3), (3, ukuran - 4)):  # finder
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                jarak = max(abs(dx), abs(dy))
+                pasang(cx + dx, cy + dy, jarak not in (2, 4))
+    posisi = _qr_posisi_alignment(versi)
+    for i, cy in enumerate(posisi):
+        for j, cx in enumerate(posisi):
+            if (i, j) in ((0, 0), (0, len(posisi) - 1),
+                          (len(posisi) - 1, 0)):
+                continue  # tumpang tindih finder
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    pasang(cx + dx, cy + dy, max(abs(dx), abs(dy)) != 1)
+
+    def gambar_format(mask):
+        bit = _qr_format_bit(mask)
+        ambil = lambda i: ((bit >> i) & 1) == 1
+        for i in range(6):
+            pasang(8, i, ambil(i))
+        pasang(8, 7, ambil(6)); pasang(8, 8, ambil(7)); pasang(7, 8, ambil(8))
+        for i in range(9, 15):
+            pasang(14 - i, 8, ambil(i))
+        for i in range(8):
+            pasang(ukuran - 1 - i, 8, ambil(i))
+        for i in range(8, 15):
+            pasang(8, ukuran - 15 + i, ambil(i))
+        pasang(8, ukuran - 8, True)  # modul gelap tetap
+
+    gambar_format(0)  # tandai area format sebagai modul fungsi
+    if versi >= 7:  # info versi (18 bit, dua salinan)
+        sisa = versi
+        for _ in range(12):
+            sisa = (sisa << 1) ^ ((sisa >> 11) * 0x1F25)
+        bit = versi << 12 | sisa
+        for i in range(18):
+            gelap = ((bit >> i) & 1) == 1
+            pasang(ukuran - 11 + i % 3, i // 3, gelap)
+            pasang(i // 3, ukuran - 11 + i % 3, gelap)
+
+    codeword = _qr_codewords(data, versi)
+    bit_data = [((cw >> (7 - i)) & 1) == 1 for cw in codeword
+                for i in range(8)]
+    bit_data += [False] * (_qr_modul_mentah(versi) % 8)  # bit sisa
+    idx, kanan = 0, ukuran - 1
+    naik = True
+    while kanan >= 1:
+        if kanan == 6:
+            kanan = 5  # lewati kolom timing vertikal
+        for vert in range(ukuran):
+            y = ukuran - 1 - vert if naik else vert
+            for x in (kanan, kanan - 1):
+                if not fungsi[y][x]:
+                    modul[y][x] = bit_data[idx] if idx < len(bit_data) \
+                        else False
+                    idx += 1
+        kanan -= 2
+        naik = not naik
+
+    def terapkan_mask(mask):
+        hasil = [baris[:] for baris in modul]
+        for y in range(ukuran):
+            for x in range(ukuran):
+                if fungsi[y][x]:
+                    continue
+                if mask == 0:
+                    balik = (x + y) % 2 == 0
+                elif mask == 1:
+                    balik = y % 2 == 0
+                elif mask == 2:
+                    balik = x % 3 == 0
+                elif mask == 3:
+                    balik = (x + y) % 3 == 0
+                elif mask == 4:
+                    balik = (x // 3 + y // 2) % 2 == 0
+                elif mask == 5:
+                    balik = (x * y) % 2 + (x * y) % 3 == 0
+                elif mask == 6:
+                    balik = ((x * y) % 2 + (x * y) % 3) % 2 == 0
+                else:
+                    balik = ((x + y) % 2 + (x * y) % 3) % 2 == 0
+                if balik:
+                    hasil[y][x] = not hasil[y][x]
+        return hasil
+
+    terbaik = None
+    for mask in range(8):
+        calon = terapkan_mask(mask)
+        # gambar format mask ini ke salinan calon
+        simpan = [baris[:] for baris in modul]
+        for y in range(ukuran):
+            modul[y][:] = calon[y]
+        gambar_format(mask)
+        calon = [baris[:] for baris in modul]
+        for y in range(ukuran):
+            modul[y][:] = simpan[y]
+        skor = _qr_penalti(calon)
+        if terbaik is None or skor < terbaik[0]:
+            terbaik = (skor, calon)
+    return terbaik[1]
+
+def qr_ke_svg(teks, label="Kode QR"):
+    """Teks -> string SVG QR (quiet zone 4 modul, siap disisipkan ke HTML)."""
+    m = buat_qr_matrix(teks)
+    ukuran = len(m)
+    jalur = []
+    for y, baris in enumerate(m):
+        x = 0
+        while x < ukuran:
+            if baris[x]:
+                awal = x
+                while x < ukuran and baris[x]:
+                    x += 1
+                jalur.append(f"M{awal + 4} {y + 4}h{x - awal}v1h{awal - x}z")
+            else:
+                x += 1
+    sisi = ukuran + 8
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {sisi} '
+            f'{sisi}" role="img" aria-label="{_esc_html(label)}" '
+            f'style="width:min(320px,80vw);height:auto;background:#fff">'
+            f'<rect width="{sisi}" height="{sisi}" fill="#fff"/>'
+            f'<path d="{"".join(jalur)}" fill="#000"/></svg>')
 
 def teks_struk(t, toko):
     """Struk teks polos (lebar 32) dengan identitas toko di kepala/kaki."""
@@ -285,17 +700,29 @@ class DB:
             c.execute("DELETE FROM produk WHERE id=?", (int(pid),))
 
     def pengaturan(self):
-        """Pengaturan toko (nama/alamat/telepon/catatan/QRIS) + bawaan."""
+        """Pengaturan toko (nama/alamat/telepon/catatan/QRIS) + bawaan.
+
+        Ditambah pratinjau merchant dari payload QRIS (nama/kota) bila
+        payload terpasang dan valid.
+        """
         hasil = dict(PENGATURAN_BAWAAN)
         with self._conn() as c:
             for r in c.execute("SELECT kunci,nilai FROM pengaturan"):
                 if r["kunci"] in hasil:
                     hasil[r["kunci"]] = r["nilai"]
+        hasil["qris_merchant_nama"] = ""
+        hasil["qris_merchant_kota"] = ""
+        if hasil["qris_payload"]:
+            try:
+                info = info_payload_qris(hasil["qris_payload"])
+                hasil["qris_merchant_nama"] = info["nama_merchant"]
+                hasil["qris_merchant_kota"] = info["kota"]
+            except ValueError:
+                pass  # payload lama rusak: pratinjau kosong, checkout fallback
         return hasil
 
     def pengaturan_simpan(self, d):
         """Simpan pengaturan toko; field yang tidak dikirim tidak berubah."""
-        sekarang = self.pengaturan()
         baru = {}
         if "nama_toko" in d:
             nama = str(d["nama_toko"] or "").strip()
@@ -308,13 +735,14 @@ class DB:
                 baru[kunci] = str(d[kunci] or "").strip()[:maks]
         if "qris_gambar" in d:
             baru["qris_gambar"] = validasi_qris_gambar(d["qris_gambar"])
+        if "qris_payload" in d:
+            baru["qris_payload"] = validasi_qris_payload(d["qris_payload"])
         with self.lock, self._conn() as c:
             c.executemany(
                 "INSERT INTO pengaturan(kunci,nilai) VALUES(?,?)"
                 " ON CONFLICT(kunci) DO UPDATE SET nilai=excluded.nilai",
                 list(baru.items()))
-        sekarang.update(baru)
-        return sekarang
+        return self.pengaturan()
 
     def import_produk_csv(self, teks):
         """Import produk dari teks CSV; return laporan dict.
@@ -408,7 +836,7 @@ class DB:
                 c.execute("UPDATE produk SET stok=stok-? WHERE id=?",
                           (b["qty"], b["produk_id"]))
         toko = {k: v for k, v in self.pengaturan().items()
-                if k != "qris_gambar"}
+                if not k.startswith("qris_")}
         return {"id": tid, "waktu": waktu, "items": baris, "metode": metode,
                 "dibayar": int(dibayar), "kembalian": kembalian,
                 "toko": toko, **t}
@@ -569,7 +997,7 @@ class DB:
                 "SELECT nama,harga,qty FROM transaksi_item WHERE transaksi_id=?",
                 (r["id"],)).fetchall()]
         d["toko"] = {k: v for k, v in self.pengaturan().items()
-                     if k != "qris_gambar"}
+                     if not k.startswith("qris_")}
         return d
 
 # ------------------------------------------------------------ export CSV
@@ -901,14 +1329,27 @@ dicentang. <b>Tidak bisa dibatalkan</b> — export CSV dulu kalau ragu.</p>
 <input id="s-catatan" placeholder="cth. Terima kasih, ditunggu lagi!">
 <button class="utama" id="simpan-pengaturan">Simpan pengaturan</button>
 <div id="pesan-pengaturan"></div></div>
-<div class="panel" style="margin-top:12px"><h2>QRIS statis toko</h2>
-<p class="kecil">Upload gambar QRIS statis milik tokomu sendiri (dari aplikasi
-merchant bank/e-wallet: DANA, OVO, GoPay, BRI, BCA, dll). Saat pembeli bayar
-pakai QRIS, gambar ini ditampilkan besar beserta nominalnya; pembeli scan dan
-memasukkan nominal, lalu kasir menekan <b>Sudah dibayar</b> setelah memastikan
-uang masuk di aplikasi merchant. Ini QRIS statis: gratis, tanpa gateway,
-konfirmasi manual. QRIS dinamis (nominal otomatis + konfirmasi otomatis)
-butuh payment gateway dan ada di roadmap.</p>
+<div class="panel" style="margin-top:12px"><h2>QRIS toko</h2>
+<p class="kecil"><b>Cara utama (nominal otomatis):</b> tempel <b>payload</b>
+QRIS statis tokomu — teks panjang diawali <code>00020101...</code> hasil
+decode gambar QR merchant (mis. scan QR tokomu pakai aplikasi pembaca QR,
+salin teksnya). kasir-lite memvalidasi payload (struktur + CRC) lalu saat
+checkout membuat QR <b>dinamis</b> dengan nominal sudah tertanam, jadi
+pembeli tinggal scan dan konfirmasi di aplikasi pembayaran, tanpa mengetik
+nominal. Tetap gratis dan tanpa gateway, jadi konfirmasi masih manual:
+kasir memastikan uang masuk di aplikasi merchant lalu menekan
+<b>Sudah dibayar</b>. Konfirmasi otomatis butuh payment gateway (roadmap).</p>
+<label class="kecil">Payload QRIS statis</label>
+<textarea id="s-qris-payload" placeholder="00020101021126...6304XXXX"
+ style="min-height:80px"></textarea>
+<p class="kecil" id="s-qris-merchant"></p>
+<button class="utama" id="simpan-qris-payload">Simpan payload QRIS</button>
+<button class="batal" id="hapus-qris-payload" hidden>Hapus payload QRIS</button>
+<p class="kecil" style="margin-top:16px"><b>Cadangan (gambar statis):</b>
+upload gambar QRIS statis milik tokomu sendiri (dari aplikasi merchant
+bank/e-wallet: DANA, OVO, GoPay, BRI, BCA, dll). Dipakai bila payload belum
+dipasang: gambar ditampilkan besar beserta nominalnya dan pembeli
+memasukkan nominal sendiri.</p>
 <input id="s-qris-file" type="file" accept="image/png,image/jpeg,image/webp">
 <div style="text-align:center;margin:10px 0">
 <img id="s-qris-preview" alt="QRIS toko" hidden
@@ -920,12 +1361,15 @@ butuh payment gateway dan ada di roadmap.</p>
 </main>
 <div id="qris-modal" hidden><div id="qris-kotak">
 <h2 style="margin:0">Bayar pakai QRIS</h2>
-<p class="kecil">Minta pembeli scan QR ini dan masukkan nominal persis:</p>
+<p class="kecil" id="qris-petunjuk">Minta pembeli scan QR ini:</p>
 <div id="qris-jumlah">Rp0</div>
+<div id="qris-dinamis" hidden></div>
+<p class="kecil" id="qris-merchant"></p>
 <img id="qris-gambar-besar" alt="QRIS toko" hidden>
-<p class="peringatan" id="qris-belum" hidden>Gambar QRIS belum dipasang.
-Pasang dulu di tab <b>Pengaturan</b>, atau pembeli scan QRIS cetak di meja
-kasir seperti biasa lalu tekan Sudah dibayar.</p>
+<p class="peringatan" id="qris-belum" hidden>QRIS belum dipasang.
+Pasang payload atau gambar QRIS dulu di tab <b>Pengaturan</b>, atau pembeli
+scan QRIS cetak di meja kasir seperti biasa lalu tekan Sudah dibayar.</p>
+<p class="peringatan" id="qris-galat" hidden></p>
 <p class="kecil">Cek uang masuk di aplikasi merchant, baru tekan:</p>
 <button class="utama" id="qris-sudah">✓ Sudah dibayar</button>
 <button class="batal" id="qris-batal">Batal</button>
@@ -981,13 +1425,36 @@ async function prosesCheckout(){try{const t=hitung();
   (hasil.kembalian?`Kembalian <b>${rp(hasil.kembalian)}</b>. `:"")+
   `<button onclick="cetakStruk(${hasil.id})">Cetak struk</button></div>`;
  window._struk=hasil}catch(e){$("pesan").innerHTML=`<div class="peringatan">${e.message}</div>`}}
-$("checkout").onclick=()=>{if(metode!=="qris"){prosesCheckout();return}
- // QRIS statis: tampilkan QR toko besar + nominal, konfirmasi manual.
- $("qris-jumlah").textContent=rp(hitung().total);
+$("checkout").onclick=async()=>{if(metode!=="qris"){prosesCheckout();return}
+ // QRIS: payload terpasang -> QR dinamis nominal tertanam; kalau tidak,
+ // gambar statis + pembeli ketik nominal. Konfirmasi tetap manual.
+ const total=hitung().total;
+ $("qris-jumlah").textContent=rp(total);
+ $("qris-dinamis").hidden=true;$("qris-gambar-besar").hidden=true;
+ $("qris-belum").hidden=true;$("qris-galat").hidden=true;
+ $("qris-merchant").textContent="";
+ $("qris-petunjuk").textContent="Minta pembeli scan QR ini:";
+ $("qris-modal").hidden=false;
+ if(pengaturan.qris_payload){
+  try{const d=await api("/api/qris/dinamis",{method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({nominal:total})});
+   $("qris-dinamis").innerHTML=d.svg;$("qris-dinamis").hidden=false;
+   $("qris-petunjuk").textContent=
+    "Nominal sudah tertanam di QR. Minta pembeli scan dan konfirmasi:";
+   $("qris-merchant").textContent=
+    [d.nama_merchant,d.kota].filter(Boolean).join(" · ");
+   return}
+  catch(e){$("qris-galat").textContent=
+   "QR dinamis gagal dibuat ("+e.message+"). "+
+   (pengaturan.qris_gambar?"Memakai gambar QRIS statis di bawah; "+
+    "pembeli memasukkan nominal sendiri.":"");
+   $("qris-galat").hidden=false}}
  const ada=!!pengaturan.qris_gambar;
  $("qris-gambar-besar").hidden=!ada;$("qris-belum").hidden=ada;
- if(ada)$("qris-gambar-besar").src=pengaturan.qris_gambar;
- $("qris-modal").hidden=false};
+ if(ada){$("qris-gambar-besar").src=pengaturan.qris_gambar;
+  $("qris-petunjuk").textContent=
+   "Minta pembeli scan QR ini dan masukkan nominal persis:"}};
 $("qris-sudah").onclick=()=>{$("qris-modal").hidden=true;prosesCheckout()};
 $("qris-batal").onclick=()=>{$("qris-modal").hidden=true};
 const escAwal=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1171,7 +1638,14 @@ function tampilPengaturan(){const p=pengaturan;
  const ada=!!p.qris_gambar;
  $("s-qris-preview").hidden=!ada;$("s-qris-kosong").hidden=ada;
  $("hapus-qris").hidden=!ada;
- if(ada)$("s-qris-preview").src=p.qris_gambar}
+ if(ada)$("s-qris-preview").src=p.qris_gambar;
+ $("s-qris-payload").value=p.qris_payload||"";
+ $("hapus-qris-payload").hidden=!p.qris_payload;
+ $("s-qris-merchant").textContent=p.qris_payload?
+  ("Merchant terdeteksi: "+(p.qris_merchant_nama||"(nama tidak ada)")+
+   (p.qris_merchant_kota?" · "+p.qris_merchant_kota:"")+
+   " — QR dinamis nominal otomatis aktif saat checkout."):
+  "Belum ada payload: checkout memakai gambar statis (pembeli ketik nominal)."}
 async function muatPengaturan(){pengaturan=await api("/api/pengaturan");
  tampilPengaturan()}
 async function simpanPengaturan(d){pengaturan=await api("/api/pengaturan",
@@ -1193,6 +1667,15 @@ $("s-qris-file").addEventListener("change",e=>{const f=e.target.files[0];
  r.readAsDataURL(f)});
 $("hapus-qris").onclick=async()=>{if(!confirm("Hapus gambar QRIS?"))return;
  await simpanPengaturan({qris_gambar:""})};
+$("simpan-qris-payload").onclick=async()=>{try{
+ await simpanPengaturan({qris_payload:$("s-qris-payload").value});
+ $("pesan-pengaturan").innerHTML='<div class="peringatan">Payload QRIS '+
+  'tersimpan dan valid. QR dinamis nominal otomatis aktif.</div>'}
+ catch(e){$("pesan-pengaturan").innerHTML=
+  `<div class="peringatan">${esc(e.message)}</div>`}};
+$("hapus-qris-payload").onclick=async()=>{
+ if(!confirm("Hapus payload QRIS? Checkout kembali ke gambar statis."))return;
+ await simpanPengaturan({qris_payload:""})};
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
  document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("aktif",x===b));
  ["kasir","produk","laporan","riwayat","pengaturan"].forEach(t=>$("tab-"+t).hidden=t!==b.dataset.tab);
@@ -1342,6 +1825,23 @@ def buat_handler(db):
                     self._json({"ok": True})
                 elif self.path == "/api/pengaturan":
                     self._json(db.pengaturan_simpan(d))
+                elif self.path == "/api/qris/dinamis":
+                    # QR dinamis dari payload statis tersimpan + nominal:
+                    # nominal tertanam di QR, konfirmasi tetap manual.
+                    nominal = d.get("nominal")
+                    if isinstance(nominal, bool) or \
+                            not isinstance(nominal, int):
+                        raise ValueError("Nominal harus bilangan bulat rupiah")
+                    p = db.pengaturan()
+                    if not p["qris_payload"]:
+                        raise ValueError("Payload QRIS belum dipasang di "
+                                         "Pengaturan")
+                    payload = qris_dinamis(p["qris_payload"], nominal)
+                    self._json({
+                        "nominal": nominal, "payload": payload,
+                        "svg": qr_ke_svg(payload, "QRIS " + rupiah(nominal)),
+                        "nama_merchant": p["qris_merchant_nama"],
+                        "kota": p["qris_merchant_kota"]})
                 elif self.path == "/api/transaksi/hapus":
                     self._json(db.transaksi_hapus(
                         d["id"], d.get("kembalikan_stok", True)))

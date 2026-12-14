@@ -4,10 +4,13 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from kasir import (DB, export_laporan_csv, export_laporan_html,
-                   export_produk_csv, export_riwayat_csv, hitung_total,
-                   hitung_kembalian, parse_csv_produk, parse_harga, rupiah,
-                   teks_struk, validasi_qris_gambar)
+from kasir import (DB, buat_qr_matrix, crc16_ccitt, export_laporan_csv,
+                   export_laporan_html, export_produk_csv,
+                   export_riwayat_csv, hitung_total, hitung_kembalian,
+                   info_payload_qris, parse_csv_produk, parse_harga,
+                   parse_payload_qris, qr_ke_svg, qris_dinamis, rupiah,
+                   teks_struk, validasi_qris_gambar,
+                   validasi_qris_payload)
 
 
 class TestLogika(unittest.TestCase):
@@ -419,6 +422,206 @@ class TestLaporanRiwayatHapus(unittest.TestCase):
         for wajib in ("Warung Uji", "Laporan Penjualan", "Rp6.000",
                       "Per metode bayar", "Daftar transaksi", "Kopi Sachet"):
             self.assertIn(wajib, html)
+
+
+
+def _tlv(tag, nilai):
+    return f"{tag}{len(nilai):02d}{nilai}"
+
+
+def _payload_statis(tambahan_tag=""):
+    """Payload QRIS statis sintetis (merchant fiktif) dengan CRC benar."""
+    merchant = (_tlv("00", "ID.CO.QRIS.WWW")
+                + _tlv("01", "936009153123456789")
+                + _tlv("02", "12345678901234567890")
+                + _tlv("03", "UMI"))
+    badan = (_tlv("00", "01") + _tlv("01", "11") + _tlv("26", merchant)
+             + _tlv("52", "5411") + _tlv("53", "360") + tambahan_tag
+             + _tlv("58", "ID") + _tlv("59", "WARUNG BU SARI")
+             + _tlv("60", "JAKARTA SELATAN") + _tlv("61", "10110")
+             + "6304")
+    return badan + f"{crc16_ccitt(badan):04X}"
+
+
+class TestPayloadQRIS(unittest.TestCase):
+    def test_crc16_vektor_dikenal(self):
+        # Vektor uji standar CRC-16/CCITT-FALSE.
+        self.assertEqual(crc16_ccitt("123456789"), 0x29B1)
+        self.assertEqual(crc16_ccitt(b"123456789"), 0x29B1)
+        self.assertEqual(crc16_ccitt(""), 0xFFFF)
+
+    def test_validasi_payload_bagus_dan_kosong(self):
+        p = _payload_statis()
+        self.assertEqual(validasi_qris_payload(p), p)
+        self.assertEqual(validasi_qris_payload("  " + p + "\n"), p)
+        self.assertEqual(validasi_qris_payload(""), "")   # kosong = hapus
+        self.assertEqual(validasi_qris_payload(None), "")
+
+    def test_validasi_tolak_crc_salah_dan_bukan_qris(self):
+        p = _payload_statis()
+        rusak = p[:-1] + ("0" if p[-1] != "0" else "1")
+        with self.assertRaises(ValueError):   # CRC tidak cocok
+            validasi_qris_payload(rusak)
+        with self.assertRaises(ValueError):   # bukan EMV sama sekali
+            validasi_qris_payload("https://contoh.id/bayar")
+        with self.assertRaises(ValueError):   # terpotong
+            validasi_qris_payload(p[:60])
+        # CRC benar tapi tanpa template merchant (tag 26-51): bukan QRIS.
+        badan = _tlv("00", "01") + _tlv("53", "360") + "6304"
+        with self.assertRaises(ValueError):
+            validasi_qris_payload(badan + f"{crc16_ccitt(badan):04X}")
+        # Tag 00 bukan "01".
+        badan = _tlv("00", "02") + _tlv("26", _tlv("00", "ID.CO.QRIS.WWW")) \
+            + "6304"
+        with self.assertRaises(ValueError):
+            validasi_qris_payload(badan + f"{crc16_ccitt(badan):04X}")
+
+    def test_info_merchant_dari_payload(self):
+        info = info_payload_qris(_payload_statis())
+        self.assertEqual(info["nama_merchant"], "WARUNG BU SARI")
+        self.assertEqual(info["kota"], "JAKARTA SELATAN")
+
+    def test_konversi_dinamis_nominal_tertanam(self):
+        dinamis = qris_dinamis(_payload_statis(), 27000)
+        tags = dict(parse_payload_qris(dinamis))
+        self.assertEqual(tags["01"], "12")        # point of initiation
+        self.assertEqual(tags["54"], "27000")     # nominal tanpa desimal
+        self.assertEqual(tags["59"], "WARUNG BU SARI")
+        # Hasil konversi sendiri lolos validasi (CRC baru benar).
+        self.assertEqual(validasi_qris_payload(dinamis), dinamis)
+        # Tag 54 disisipkan sebelum tag 58 (urutan EMV lazim).
+        urutan = [t for t, _ in parse_payload_qris(dinamis)]
+        self.assertLess(urutan.index("54"), urutan.index("58"))
+
+    def test_konversi_buang_tip_dan_ganti_nominal_lama(self):
+        # Payload yang sudah dinamis + ada tag tip: konversi ulang
+        # mengganti nominal (bukan dobel) dan membuang 55/56/57.
+        awal = _payload_statis(_tlv("54", "1000") + _tlv("55", "01")
+                               + _tlv("56", "500") + _tlv("57", "5"))
+        dinamis = qris_dinamis(awal, 45000)
+        daftar = parse_payload_qris(dinamis)
+        tags = dict(daftar)
+        self.assertEqual(tags["54"], "45000")
+        self.assertEqual([t for t, _ in daftar].count("54"), 1)
+        for tip in ("55", "56", "57"):
+            self.assertNotIn(tip, tags)
+        self.assertEqual(validasi_qris_payload(dinamis), dinamis)
+
+    def test_konversi_nominal_tidak_valid(self):
+        p = _payload_statis()
+        for jelek in (0, -1000, 27.5, "27000", True, None):
+            with self.assertRaises(ValueError):
+                qris_dinamis(p, jelek)
+        with self.assertRaises(ValueError):   # payload rusak ikut ditolak
+            qris_dinamis("bukan payload", 1000)
+
+    def test_payload_tersimpan_di_pengaturan(self):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        os.unlink(tmp.name)
+        try:
+            db = DB(tmp.name)
+            self.assertEqual(db.pengaturan()["qris_payload"], "")
+            p = _payload_statis()
+            hasil = db.pengaturan_simpan({"qris_payload": p})
+            self.assertEqual(hasil["qris_payload"], p)
+            self.assertEqual(hasil["qris_merchant_nama"], "WARUNG BU SARI")
+            self.assertEqual(hasil["qris_merchant_kota"],
+                             "JAKARTA SELATAN")
+            with self.assertRaises(ValueError):
+                db.pengaturan_simpan({"qris_payload": p[:-4] + "0000"})
+            # Payload tidak ikut ke data struk.
+            kopi = db.produk_list("kopi")[0]
+            r = db.checkout([{"produk_id": kopi["id"], "qty": 1}],
+                            "qris", 0)
+            self.assertNotIn("qris_payload", r["toko"])
+            db.pengaturan_simpan({"qris_payload": ""})   # hapus
+            self.assertEqual(db.pengaturan()["qris_payload"], "")
+            self.assertEqual(db.pengaturan()["qris_merchant_nama"], "")
+        finally:
+            os.unlink(tmp.name)
+
+
+class TestEncoderQR(unittest.TestCase):
+    # Matriks acuan "HELLO" (versi 1, level M, mode byte). Diverifikasi
+    # di luar test suite: dirender ke PNG lalu di-decode zxing-cpp kembali
+    # ke "HELLO" persis; payload QRIS 162-302 karakter dan satu payload
+    # per versi 1-20 juga lolos decode yang sama, dan matriks kapasitas
+    # penuh versi 4-20 identik dengan segno (mode byte, level M).
+    HELLO = [
+            "111111101101001111111",
+            "100000100110101000001",
+            "101110100111101011101",
+            "101110101001001011101",
+            "101110101000101011101",
+            "100000101011001000001",
+            "111111101010101111111",
+            "000000001111100000000",
+            "100010111111011111001",
+            "000111001011100101111",
+            "101100101011001110010",
+            "111001000100011010000",
+            "001011100100111000110",
+            "000000001110111001011",
+            "111111101100110001010",
+            "100000100001100100010",
+            "101110101001001110101",
+            "101110100001100001011",
+            "101110100111001111000",
+            "100000100100011000000",
+            "111111101000111110101",
+    ]
+
+    def test_matriks_acuan_hello(self):
+        m = buat_qr_matrix("HELLO")
+        self.assertEqual(["".join("1" if c else "0" for c in baris)
+                          for baris in m], self.HELLO)
+
+    def test_ukuran_versi_dan_format_bit(self):
+        # (panjang teks, ukuran matriks) = versi 1, 9, 13, 20 level M.
+        for panjang, ukuran in ((5, 21), (162, 53), (302, 69), (666, 97)):
+            m = buat_qr_matrix("A" * panjang)
+            self.assertEqual(len(m), ukuran)
+            self.assertTrue(all(len(baris) == ukuran for baris in m))
+        m = buat_qr_matrix(qris_dinamis(_payload_statis(), 27000))
+        ukuran = len(m)
+        # Baca 15 bit format dari salinan pertama; harus salah satu dari
+        # 8 nilai format level M yang sah, dan salinan kedua sama.
+        bit = [m[i][8] for i in range(6)] + [m[7][8], m[8][8], m[8][7]] \
+            + [m[8][14 - i] for i in range(9, 15)]
+        teks_bit = "".join("1" if b else "0" for b in reversed(bit))
+        sah = {"101010000010010", "101000100100101", "101111001111100",
+               "101101101001011", "100010111111001", "100000011001110",
+               "100111110010111", "100101010100000"}
+        self.assertIn(teks_bit, sah)
+        bit2 = [m[8][ukuran - 1 - i] for i in range(8)] \
+            + [m[ukuran - 15 + i][8] for i in range(8, 15)]
+        self.assertEqual(bit, bit2)
+        self.assertTrue(m[ukuran - 8][8])   # modul gelap tetap
+        # Pola finder pojok kiri atas utuh.
+        self.assertTrue(all(m[0][x] for x in range(7)))
+        self.assertTrue(m[3][3] and not m[1][1])
+
+    def test_hash_matriks_kapasitas_penuh(self):
+        # "A"*62 = kapasitas penuh versi 4-M; hash ini dari matriks yang
+        # terverifikasi identik dengan segno + ter-decode zxing-cpp.
+        import hashlib
+        m = buat_qr_matrix("A" * 62)
+        ringkas = hashlib.sha256(
+            "".join("1" if c else "0" for baris in m for c in baris)
+            .encode()).hexdigest()
+        self.assertEqual(
+            ringkas,
+            "3f87b681aacf98f99a510cf11a551d8729f099a07d362dd990bff0920086330b")
+
+    def test_svg_dan_terlalu_panjang(self):
+        svg = qr_ke_svg(qris_dinamis(_payload_statis(), 27000),
+                        "QRIS Rp27.000")
+        self.assertTrue(svg.startswith("<svg"))
+        self.assertIn('viewBox="0 0 61 61"', svg)  # versi 9 (53) + quiet 8
+        self.assertIn('aria-label="QRIS Rp27.000"', svg)
+        with self.assertRaises(ValueError):
+            buat_qr_matrix("A" * 700)   # lewat kapasitas versi 20-M
 
 
 if __name__ == "__main__":

@@ -27,9 +27,11 @@ sekalipun.
 - **Pengaturan toko** — nama toko, alamat, telepon/WhatsApp, dan catatan
   kaki struk bisa diubah di tab **Pengaturan**; muncul di kepala aplikasi
   dan di struk (tersimpan di SQLite).
-- **Pembayaran tunai / QRIS / kartu** — QRIS statis toko bisa diupload di
-  tab Pengaturan dan ditampilkan besar saat checkout (lihat "QRIS" di
-  bawah). Tidak ada kredensial pembayaran di aplikasi ini.
+- **Pembayaran tunai / QRIS / kartu** — tempel payload QRIS statis toko di
+  tab Pengaturan dan checkout menampilkan QR **dinamis dengan nominal
+  sudah tertanam** (pembeli tinggal scan, tanpa mengetik nominal); gambar
+  QR statis tetap bisa diupload sebagai cadangan (lihat "QRIS" di bawah).
+  Tidak ada kredensial pembayaran di aplikasi ini.
 - **Kembalian otomatis** untuk pembayaran tunai.
 - **Stok otomatis** — terpotong tiap transaksi, kartu produk menandai
   stok menipis (kuning) dan habis (merah), checkout menolak qty melebihi
@@ -113,36 +115,49 @@ curl -X POST -H "Content-Type: text/csv" \
 ## Pengaturan toko & QRIS
 
 Tab **Pengaturan** berisi identitas toko (nama, alamat, telepon/WhatsApp,
-catatan kaki struk) dan gambar QRIS statis. Identitas toko tampil di
-kepala aplikasi dan tercetak di struk, termasuk cetak ulang dari riwayat.
+catatan kaki struk) dan QRIS toko. Identitas toko tampil di kepala
+aplikasi dan tercetak di struk, termasuk cetak ulang dari riwayat.
 
 Ada dua cara mengintegrasikan QRIS ke aplikasi kasir:
 
-### a) QRIS statis — sudah jalan di kasir-lite (gratis, konfirmasi manual)
+### a) QRIS statis → dinamis lokal — sudah jalan di kasir-lite (gratis, konfirmasi manual)
 
 1. Daftar jadi merchant QRIS di bank/e-wallet yang kamu pakai (DANA,
    OVO, GoPay, BRI, BCA, Mandiri, dll — biasanya gratis lewat aplikasi
-   merchant-nya), lalu unduh gambar QR statis tokomu.
-2. Di kasir-lite buka tab **Pengaturan** → upload gambar QR itu
-   (PNG/JPG/WebP, maks sekitar 2 MB). Gambar tersimpan lokal di database.
-3. Saat pembeli bayar, pilih metode **QRIS** lalu tekan **BAYAR**: QR
-   toko tampil besar beserta nominal persisnya. Pembeli scan dan
-   memasukkan nominal sendiri, kasir memastikan uang masuk di aplikasi
-   merchant, lalu menekan **✓ Sudah dibayar** untuk menyelesaikan
-   transaksi.
+   merchant-nya), lalu ambil QR statis tokomu.
+2. Di kasir-lite buka tab **Pengaturan** → tempel **payload** QRIS statis
+   tokomu: teks panjang diawali `00020101...` hasil decode gambar QR
+   merchant (mis. scan QR tokomu pakai aplikasi pembaca QR lalu salin
+   teksnya). kasir-lite memvalidasi payload-nya (struktur EMV + CRC16)
+   dan menampilkan nama merchant + kota yang terdeteksi, jadi kamu bisa
+   memastikan itu benar QR tokomu sebelum dipakai. Payload tersimpan
+   lokal di database.
+3. Saat pembeli bayar, pilih metode **QRIS** lalu tekan **BAYAR**:
+   kasir-lite mengubah payload statis itu jadi QR **dinamis** secara
+   lokal (nominal transaksi ditanam di QR) dan menampilkannya besar.
+   Pembeli tinggal scan dan konfirmasi di aplikasi pembayaran — nominal
+   sudah terisi persis, tidak ada ketik manual yang bisa salah. Kasir
+   memastikan uang masuk di aplikasi merchant, lalu menekan
+   **✓ Sudah dibayar** untuk menyelesaikan transaksi.
 
-Kelebihan: gratis, tanpa akun gateway, tanpa API key. Kekurangan:
-nominal diisi pembeli (bisa salah ketik) dan konfirmasi manual oleh
-kasir. Biaya MDR QRIS dari penyedia (umumnya sekitar 0,7% untuk usaha
-kecil/menengah, usaha mikro lebih rendah) tetap berlaku sesuai ketentuan
-bank/e-wallet merchant-mu — itu urusanmu dengan penyedia, aplikasi ini
-tidak menyentuh uangnya.
+Belum punya payload-nya? Gambar QR statis tetap bisa diupload di tab
+yang sama (PNG/JPG/WebP, maks sekitar 2 MB) sebagai cadangan: gambar
+ditampilkan besar beserta nominalnya dan pembeli memasukkan nominal
+sendiri. Payload selalu didahulukan bila keduanya terpasang.
 
-### b) QRIS dinamis via payment gateway — roadmap, belum dibuat
+Kelebihan: gratis, tanpa akun gateway, tanpa API key, nominal tidak bisa
+salah ketik. Kekurangan: konfirmasi masih manual oleh kasir (aplikasi
+tidak tahu sendiri uang sudah masuk). Biaya MDR QRIS dari penyedia
+(umumnya sekitar 0,7% untuk usaha kecil/menengah, usaha mikro lebih
+rendah) tetap berlaku sesuai ketentuan bank/e-wallet merchant-mu — itu
+urusanmu dengan penyedia, aplikasi ini tidak menyentuh uangnya.
 
-Lewat payment gateway (Midtrans, Xendit, DOKU, dll) aplikasi bisa membuat
-QR per transaksi dengan nominal sudah tertanam, dan pembayaran
-terkonfirmasi otomatis lewat webhook — kasir tidak perlu cek manual.
+### b) Konfirmasi otomatis via payment gateway — roadmap, belum dibuat
+
+Nominal tertanam sudah jalan lewat cara (a) di atas. Yang belum bisa
+tanpa payment gateway (Midtrans, Xendit, DOKU, dll) adalah konfirmasi
+otomatis: pembayaran terkonfirmasi lewat webhook sehingga kasir tidak
+perlu cek manual dan menekan "Sudah dibayar".
 Syaratnya: akun merchant di gateway, API key (rahasia, jangan pernah
 ditaruh di kode/repo), server yang bisa menerima webhook dari internet,
 dan biaya MDR sekitar 0,7% per transaksi. Karena kasir-lite offline dan
@@ -211,16 +226,22 @@ filter riwayat. Untuk membersihkan:
 python3 -m unittest discover -s tests -v
 ```
 
-33 tes: logika total/diskon/pajak/kembalian, checkout memotong stok,
+45 tes: logika total/diskon/pajak/kembalian, checkout memotong stok,
 penolakan stok tidak cukup, CRUD produk, laporan harian, riwayat,
 import CSV (parsing harga/header, duplikat SKU/barcode, baris invalid),
 export CSV (round-trip produk export→import, riwayat per item,
 laporan, detail transaksi untuk cetak ulang struk), pengaturan toko
 (persisten, simpan sebagian, validasi gambar QRIS, struk memuat
-identitas toko), dan laporan/riwayat (agregasi rentang tanggal, filter
+identitas toko), laporan/riwayat (agregasi rentang tanggal, filter
 + pencarian riwayat, hapus satu transaksi mengembalikan stok, hapus
 rentang/semua tanpa menyentuh produk & pengaturan, unduhan laporan CSV
-terstruktur + HTML).
+terstruktur + HTML), dan QRIS dinamis (vektor CRC16, validasi payload
+tolak CRC salah/bukan QRIS, konversi statis→dinamis nominal tertanam +
+buang tag tip + ganti nominal lama, nama merchant dari payload, encoder
+QR matriks acuan + format bit + SVG). Encoder QR juga diverifikasi di
+luar test suite: hasil render di-decode kembali persis (zxing-cpp) untuk
+payload QRIS 162–302 karakter dan satu payload per versi QR 1–20, dan
+matriks kapasitas penuh versi 4–20 identik dengan library segno.
 
 ## Roadmap
 
@@ -230,12 +251,15 @@ terstruktur + HTML).
 - ~~Cetak struk thermal 58/80mm~~ (selesai lewat dialog print browser)
 - ~~Pengaturan toko + QRIS statis~~ (selesai — tab Pengaturan, QR tampil
   besar saat checkout, konfirmasi manual "Sudah dibayar")
+- ~~QRIS dinamis nominal tertanam~~ (selesai — payload statis divalidasi
+  EMV+CRC lalu diubah lokal jadi QR dinamis per transaksi; konfirmasi
+  tetap manual, gambar statis jadi cadangan)
 - ~~Laporan per periode + unduhan rapi + hapus riwayat~~ (selesai —
   preset/rentang tanggal, CSV terstruktur + HTML siap cetak, filter &
   pencarian riwayat, hapus satu/rentang/semua dengan konfirmasi)
-- QRIS dinamis via payment gateway (Midtrans/Xendit/dll: nominal
-  tertanam, konfirmasi otomatis via webhook, butuh akun merchant +
-  API key + komponen online)
+- Konfirmasi QRIS otomatis via payment gateway (Midtrans/Xendit/dll:
+  webhook pembayaran masuk, butuh akun merchant + API key + komponen
+  online)
 - Cetak struk ESC/POS langsung ke printer thermal Bluetooth/USB
   (senyap, tanpa dialog, auto-cutter)
 - Multi-user dengan role (owner vs kasir) + PIN
