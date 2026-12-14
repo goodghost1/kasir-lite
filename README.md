@@ -87,6 +87,10 @@ Satu PC jadi "server kasir", HP/tablet/PC lain jadi layar kasir
 tambahan dengan data yang sama persis (produk, stok, riwayat, laporan).
 Tidak ada yang perlu diinstal di HP.
 
+**PC Windows?** Ikuti [Panduan Windows](PANDUAN-WINDOWS.md) bahasa
+awam: pasang Python, unduh ZIP, klik dua kali **Mulai-Kasir.bat**,
+izinkan Firewall untuk Private networks, lalu pindai QR dari HP.
+
 1. Di PC kasir, jalankan mode LAN:
 
    ```bash
