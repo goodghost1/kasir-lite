@@ -6,8 +6,11 @@ tanpa akun. Jalankan:  python3 kasir.py [--port 8765] [--db kasir.db]
 Lalu buka http://127.0.0.1:8765
 """
 import argparse
+import csv
+import io
 import json
 import os
+import re
 import sqlite3
 import threading
 from datetime import date, datetime
@@ -32,6 +35,119 @@ def hitung_kembalian(total, dibayar):
 
 def rupiah(n):
     return "Rp" + f"{int(n):,}".replace(",", ".")
+
+# ------------------------------------------------------------ import CSV
+
+_HEADER_CSV = {
+    "nama": "nama", "name": "nama", "produk": "nama", "product": "nama",
+    "nama_produk": "nama", "product_name": "nama",
+    "harga": "harga", "price": "harga", "harga_jual": "harga",
+    "selling_price": "harga",
+    "stok": "stok", "stock": "stok", "qty": "stok", "jumlah": "stok",
+    "quantity": "stok",
+    "sku": "sku", "kode": "sku", "code": "sku", "kode_produk": "sku",
+    "barcode": "barcode", "kode_barcode": "barcode", "ean": "barcode",
+    "upc": "barcode",
+    "kategori": "kategori", "category": "kategori",
+    "stok_min": "stok_min", "stok_minimum": "stok_min",
+    "min_stock": "stok_min", "minimum_stock": "stok_min",
+}
+
+def _parse_angka(teks):
+    """'15000' / '15.000' / 'Rp15.000' / '15.000,00' -> 15000 (int)."""
+    if isinstance(teks, (int, float)):
+        nilai = float(teks)
+    else:
+        s = str(teks or "").strip().lower()
+        s = re.sub(r"^rp\.?\s*", "", s).replace(" ", "").replace("_", "")
+        if not s or not re.fullmatch(r"-?[\d.,]+", s):
+            raise ValueError(f"angka tidak valid: {teks!r}")
+        negatif = s.startswith("-")
+        s = s.lstrip("-")
+        if "." in s and "," in s:
+            # Pemisah terakhir = desimal bila diikuti 1-2 digit, sisanya ribuan.
+            desimal = "." if s.rfind(".") > s.rfind(",") else ","
+            ribuan = "," if desimal == "." else "."
+            s = s.replace(ribuan, "")
+            if len(s.rsplit(desimal, 1)[1]) <= 2:
+                s = s.replace(desimal, ".")
+            else:
+                s = s.replace(desimal, "")
+        elif "." in s or "," in s:
+            sep = "." if "." in s else ","
+            bagian = s.split(sep)
+            if len(bagian[-1]) == 3 and all(len(b) == 3 for b in bagian[1:]):
+                s = s.replace(sep, "")          # 15.000 = lima belas ribu
+            elif len(bagian) == 2 and len(bagian[1]) <= 2:
+                s = s.replace(sep, ".")         # 15000,00 = desimal
+            else:
+                raise ValueError(f"angka tidak valid: {teks!r}")
+        try:
+            nilai = float(s)
+        except ValueError:
+            raise ValueError(f"angka tidak valid: {teks!r}")
+        if negatif:
+            nilai = -nilai
+    if nilai != int(nilai):
+        nilai = round(nilai)
+    return int(nilai)
+
+def parse_harga(teks):
+    nilai = _parse_angka(teks)
+    if nilai < 0:
+        raise ValueError("harga tidak boleh negatif")
+    return nilai
+
+def parse_csv_produk(teks):
+    """Parse CSV produk. Return (baris_valid, kesalahan).
+
+    Header Indonesia/Inggris diterima (nama/name, harga/price, stok/stock,
+    sku, barcode, kategori/category, stok_min/min_stock); delimiter koma
+    atau titik koma terdeteksi dari baris header. Baris invalid tidak
+    menghentikan import: ia masuk daftar kesalahan [{baris, alasan}].
+    Kolom opsional yang tidak ada/kosong bernilai None (tidak menimpa data
+    lama saat update duplikat).
+    """
+    teks = (teks or "").lstrip("\ufeff")
+    baris_teks = [b for b in teks.splitlines() if b.strip()]
+    if not baris_teks:
+        raise ValueError("CSV kosong")
+    header = baris_teks[0]
+    delimiter = ";" if header.count(";") > header.count(",") else ","
+    pembaca = csv.DictReader(io.StringIO(teks), delimiter=delimiter)
+    kolom = {}
+    for asli in pembaca.fieldnames or []:
+        kunci = re.sub(r"[\s-]+", "_", (asli or "").strip().lower())
+        if kunci in _HEADER_CSV and _HEADER_CSV[kunci] not in kolom.values():
+            kolom[asli] = _HEADER_CSV[kunci]
+    if "nama" not in kolom.values() or "harga" not in kolom.values():
+        raise ValueError("Header CSV wajib punya kolom nama/name dan harga/price")
+    valid, kesalahan = [], []
+    for nomor, mentah in enumerate(pembaca, start=2):
+        d = {kolom[k]: (v.strip() if isinstance(v, str) else v)
+             for k, v in mentah.items() if k in kolom}
+        if not any(d.values()):
+            continue  # baris kosong diabaikan, bukan kesalahan
+        try:
+            if not d.get("nama"):
+                raise ValueError("nama kosong")
+            if not d.get("harga"):
+                raise ValueError("harga kosong")
+            baris = {"nama": d["nama"], "harga": parse_harga(d["harga"]),
+                     "sku": d.get("sku") or None,
+                     "barcode": d.get("barcode") or None,
+                     "kategori": d.get("kategori") or None,
+                     "stok": None, "stok_min": None}
+            for kunci in ("stok", "stok_min"):
+                if d.get(kunci):
+                    nilai = _parse_angka(d[kunci])
+                    if nilai < 0:
+                        raise ValueError(f"{kunci} tidak boleh negatif")
+                    baris[kunci] = nilai
+            valid.append(baris)
+        except ValueError as e:
+            kesalahan.append({"baris": nomor, "alasan": str(e)})
+    return valid, kesalahan
 
 # ---------------------------------------------------------------- database
 
@@ -112,6 +228,58 @@ class DB:
         with self.lock, self._conn() as c:
             c.execute("DELETE FROM produk WHERE id=?", (int(pid),))
 
+    def import_produk_csv(self, teks):
+        """Import produk dari teks CSV; return laporan dict.
+
+        Duplikat (SKU sama, atau barcode sama bila SKU tidak ketemu)
+        di-update harga + stoknya, bukan dibuat dobel. Kolom opsional
+        yang kosong tidak menimpa data lama. Baris invalid dilewati dan
+        dilaporkan di 'kesalahan'.
+        """
+        baris_valid, kesalahan = parse_csv_produk(teks)
+        baru = diperbarui = 0
+        with self.lock, self._conn() as c:
+            for b in baris_valid:
+                lama = None
+                if b["sku"]:
+                    lama = c.execute("SELECT * FROM produk WHERE sku=?",
+                                     (b["sku"],)).fetchone()
+                if lama is None and b["barcode"]:
+                    lama = c.execute("SELECT * FROM produk WHERE barcode=?",
+                                     (b["barcode"],)).fetchone()
+                c.execute("SAVEPOINT import_baris")
+                try:
+                    if lama is not None:
+                        c.execute(
+                            "UPDATE produk SET nama=?,harga=?,stok=?,sku=?,"
+                            "barcode=?,stok_min=?,kategori=? WHERE id=?",
+                            (b["nama"], b["harga"],
+                             b["stok"] if b["stok"] is not None else lama["stok"],
+                             b["sku"] or lama["sku"],
+                             b["barcode"] or lama["barcode"],
+                             b["stok_min"] if b["stok_min"] is not None
+                             else lama["stok_min"],
+                             b["kategori"] or lama["kategori"], lama["id"]))
+                        diperbarui += 1
+                    else:
+                        c.execute(
+                            "INSERT INTO produk(nama,sku,barcode,harga,stok,"
+                            "stok_min,kategori) VALUES(?,?,?,?,?,?,?)",
+                            (b["nama"], b["sku"], b["barcode"], b["harga"],
+                             b["stok"] or 0,
+                             b["stok_min"] if b["stok_min"] is not None else 5,
+                             b["kategori"] or "Umum"))
+                        baru += 1
+                    c.execute("RELEASE import_baris")
+                except sqlite3.IntegrityError as e:
+                    c.execute("ROLLBACK TO import_baris")
+                    c.execute("RELEASE import_baris")
+                    kesalahan.append({"baris": None,
+                                      "alasan": f"{b['nama']}: {e}"})
+        return {"masuk": baru + diperbarui, "baru": baru,
+                "diperbarui": diperbarui, "dilewati": len(kesalahan),
+                "kesalahan": kesalahan}
+
     def checkout(self, items, metode, dibayar, diskon_persen=0, pajak_persen=0):
         """items: [{produk_id, qty}]. Validasi stok, potong stok, simpan transaksi."""
         if not items:
@@ -137,10 +305,11 @@ class DB:
                 kembalian = hitung_kembalian(t["total"], int(dibayar))
             else:
                 dibayar, kembalian = t["total"], 0
+            waktu = datetime.now().isoformat(timespec="seconds")
             cur = c.execute(
                 "INSERT INTO transaksi(waktu,metode,subtotal,diskon,pajak,total,"
                 "dibayar,kembalian) VALUES(?,?,?,?,?,?,?,?)",
-                (datetime.now().isoformat(timespec="seconds"), metode,
+                (waktu, metode,
                  t["subtotal"], t["diskon"], t["pajak"], t["total"],
                  int(dibayar), kembalian))
             tid = cur.lastrowid
@@ -150,7 +319,7 @@ class DB:
                           (tid, b["produk_id"], b["nama"], b["harga"], b["qty"]))
                 c.execute("UPDATE produk SET stok=stok-? WHERE id=?",
                           (b["qty"], b["produk_id"]))
-        return {"id": tid, "items": baris, "metode": metode,
+        return {"id": tid, "waktu": waktu, "items": baris, "metode": metode,
                 "dibayar": int(dibayar), "kembalian": kembalian, **t}
 
     def riwayat(self, limit=50):
@@ -186,6 +355,63 @@ class DB:
         return {"tanggal": tanggal, "transaksi": agg["n"], "omzet": agg["omzet"],
                 "per_metode": per_metode, "terlaris": terlaris, "stok_menipis": menipis}
 
+    def transaksi_detail(self, tid):
+        """Satu transaksi + itemnya, untuk cetak ulang struk."""
+        with self._conn() as c:
+            r = c.execute("SELECT * FROM transaksi WHERE id=?",
+                          (int(tid),)).fetchone()
+            if r is None:
+                return None
+            d = dict(r)
+            d["items"] = [dict(x) for x in c.execute(
+                "SELECT nama,harga,qty FROM transaksi_item WHERE transaksi_id=?",
+                (r["id"],)).fetchall()]
+        return d
+
+# ------------------------------------------------------------ export CSV
+
+def _csv_teks(header, baris):
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(header)
+    w.writerows(baris)
+    return buf.getvalue()
+
+def export_produk_csv(produk):
+    """Katalog produk -> CSV; format sama persis dengan import (round-trip)."""
+    return _csv_teks(
+        ["nama", "sku", "barcode", "harga", "stok", "stok_min", "kategori"],
+        [[p["nama"], p.get("sku") or "", p.get("barcode") or "", p["harga"],
+          p["stok"], p["stok_min"], p.get("kategori") or "Umum"]
+         for p in produk])
+
+def export_riwayat_csv(riwayat):
+    """Riwayat transaksi -> CSV, satu baris per item transaksi."""
+    baris = []
+    for t in riwayat:
+        for i in t["items"]:
+            baris.append([t["id"], t["waktu"], t["metode"], i["nama"],
+                          i["harga"], i["qty"], i["harga"] * i["qty"],
+                          t["subtotal"], t["diskon"], t["pajak"], t["total"],
+                          t["dibayar"], t["kembalian"]])
+    return _csv_teks(
+        ["transaksi_id", "waktu", "metode", "produk", "harga", "qty",
+         "subtotal_item", "subtotal", "diskon", "pajak", "total",
+         "dibayar", "kembalian"], baris)
+
+def export_laporan_csv(lap):
+    """Laporan harian -> CSV ringkas (bagian, nama, nilai)."""
+    baris = [["ringkasan", "tanggal", lap["tanggal"]],
+             ["ringkasan", "transaksi", lap["transaksi"]],
+             ["ringkasan", "omzet", lap["omzet"]]]
+    for metode in ("tunai", "qris", "kartu"):
+        baris.append(["per_metode", metode, lap["per_metode"].get(metode, 0)])
+    for t in lap["terlaris"]:
+        baris.append(["terlaris", t["nama"], f"{t['qty']} pcs / {t['nilai']}"])
+    for p in lap["stok_menipis"]:
+        baris.append(["stok_menipis", p["nama"], p["stok"]])
+    return _csv_teks(["bagian", "nama", "nilai"], baris)
+
 # ---------------------------------------------------------------- web UI
 
 HTML = r"""<!DOCTYPE html><html lang="id"><head><meta charset="utf-8">
@@ -199,7 +425,8 @@ nav button.aktif{background:#fff;color:#14632f;font-weight:700}
 main{padding:14px;max-width:1200px;margin:auto}
 .grid{display:grid;grid-template-columns:1fr 380px;gap:14px}
 @media(max-width:820px){.grid{grid-template-columns:1fr}}
-input,select{font-size:17px;padding:12px;border:2px solid #b9c9bc;border-radius:10px;width:100%}
+input,select,textarea{font-size:17px;padding:12px;border:2px solid #b9c9bc;border-radius:10px;width:100%}
+textarea{font-family:monospace;font-size:14px;min-height:110px}
 .produk{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-top:10px}
 .kartu{background:#fff;border:2px solid #dbe5dc;border-radius:14px;padding:12px;text-align:left;
 cursor:pointer;min-height:96px;font-size:15px}
@@ -220,8 +447,14 @@ border:0;border-radius:14px;cursor:pointer;margin-top:10px}
 table{width:100%;border-collapse:collapse;background:#fff}td,th{padding:10px;border-bottom:1px solid #e3ece4;text-align:left}
 .kecil{font-size:13px;color:#5a6b5e}.peringatan{background:#fff4e0;border:2px solid #f0b429;
 border-radius:12px;padding:10px;margin:10px 0}
-#struk{max-width:340px;margin:auto;background:#fff;padding:18px;font-family:monospace}
-@media print{header,main>*{display:none}#cetak{display:block!important}}
+#struk{margin:auto;background:#fff;padding:4mm 2mm;font-family:monospace;font-size:12px;line-height:1.45}
+#struk.lebar-58{width:48mm}#struk.lebar-80{width:72mm}
+#struk hr{border:0;border-top:1px dashed #000;margin:6px 0}
+#struk .kanan{float:right}
+.unduh{display:inline-block;margin:6px 8px 6px 0;padding:12px 18px;border:2px solid #14632f;
+border-radius:12px;color:#14632f;font-weight:700;text-decoration:none;background:#fff;min-height:48px}
+@media print{body{background:#fff}header,main>*{display:none!important}
+#cetak{display:block!important}@page{margin:0}}
 </style></head><body>
 <header><b>kasir-lite</b><nav>
 <button data-tab="kasir" class="aktif">Kasir</button>
@@ -241,6 +474,9 @@ border-radius:12px;padding:10px;margin:10px 0}
 <label class="kecil">Uang dibayar (tunai)</label>
 <input id="dibayar" type="number" placeholder="0">
 <div id="kembalian" style="font-size:18px;font-weight:800;text-align:right;margin-top:6px"></div>
+<label class="kecil">Lebar kertas struk</label>
+<select id="lebar-struk"><option value="58">Thermal 58mm</option>
+<option value="80">Thermal 80mm</option></select>
 <button class="utama" id="checkout">BAYAR (F2)</button>
 <div id="pesan"></div></div></div></section>
 <section id="tab-produk" hidden><div id="peringatan"></div>
@@ -252,9 +488,27 @@ border-radius:12px;padding:10px;margin:10px 0}
 <input id="p-stok" type="number" placeholder="Stok"><input id="p-min" type="number" placeholder="Stok min" value="5">
 <input id="p-kat" placeholder="Kategori" value="Umum"></div>
 <button class="utama" id="simpan-produk">Simpan produk</button></div>
+<div class="panel" style="margin-top:12px"><h2>Import produk dari CSV</h2>
+<p class="kecil">Header wajib: <b>nama,harga</b> (atau name,price). Opsional:
+sku, barcode, stok/stock, kategori/category, stok_min. Pemisah koma atau
+titik koma; harga boleh 15000, 15.000, atau Rp15.000. SKU/barcode yang
+sudah ada di-update stok + harganya, bukan dobel. Contoh:
+<code>nama;sku;harga;stok</code> lalu <code>Beras 1kg;BRS-001;Rp15.000;20</code></p>
+<input id="csv-file" type="file" accept=".csv,text/csv">
+<textarea id="csv-teks" placeholder="…atau tempel isi CSV di sini"></textarea>
+<button class="utama" id="import-csv">Import CSV</button>
+<div id="hasil-import"></div>
+<a class="unduh" href="/api/export/produk.csv" download>⬇ Export produk CSV</a>
+<p class="kecil">File export bisa diedit di Excel lalu di-import lagi di sini
+(formatnya sama persis).</p></div>
 <table id="tabel-produk" style="margin-top:12px"></table></section>
-<section id="tab-laporan" hidden><div class="panel" id="laporan"></div></section>
-<section id="tab-riwayat" hidden><table id="tabel-riwayat"></table></section>
+<section id="tab-laporan" hidden><div class="panel" id="laporan"></div>
+<a class="unduh" href="/api/export/laporan.csv" download>⬇ Export laporan hari ini (CSV)</a>
+<a class="unduh" href="/api/export/riwayat.csv" download>⬇ Export riwayat transaksi (CSV)</a>
+</section>
+<section id="tab-riwayat" hidden>
+<a class="unduh" href="/api/export/riwayat.csv" download>⬇ Export riwayat transaksi (CSV)</a>
+<table id="tabel-riwayat"></table></section>
 <div id="cetak" hidden></div>
 </main><script>
 const rp=n=>"Rp"+n.toLocaleString("id-ID");
@@ -308,16 +562,28 @@ $("checkout").onclick=async()=>{try{const t=hitung();
   (hasil.kembalian?`Kembalian <b>${rp(hasil.kembalian)}</b>. `:"")+
   `<button onclick="cetakStruk(${hasil.id})">Cetak struk</button></div>`;
  window._struk=hasil}catch(e){$("pesan").innerHTML=`<div class="peringatan">${e.message}</div>`}};
-function cetakStruk(){const s=window._struk;if(!s)return;
- $("cetak").innerHTML=`<div id="struk"><center><b>kasir-lite</b><br>Struk #${s.id} · ${s.metode.toUpperCase()}</center><hr>`+
- s.items.map(i=>`${i.nama}<br>${i.qty} x ${rp(i.harga)}<span style="float:right">${rp(i.qty*i.harga)}</span><br>`).join("")+
- `<hr>Subtotal<span style="float:right">${rp(s.subtotal)}</span><br>`+
- (s.diskon?`Diskon<span style="float:right">−${rp(s.diskon)}</span><br>`:"")+
- (s.pajak?`Pajak<span style="float:right">${rp(s.pajak)}</span><br>`:"")+
- `<b>Total<span style="float:right">${rp(s.total)}</span></b><br>`+
- `Dibayar<span style="float:right">${rp(s.dibayar)}</span><br>`+
- `Kembalian<span style="float:right">${rp(s.kembalian)}</span><hr><center>Terima kasih!</center></div>`;
+const escAwal=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+$("lebar-struk").value=localStorage.getItem("lebar-struk")||"58";
+$("lebar-struk").addEventListener("change",e=>
+ localStorage.setItem("lebar-struk",e.target.value));
+function renderStruk(s){const lebar=$("lebar-struk").value;
+ $("cetak").innerHTML=`<div id="struk" class="lebar-${lebar}">`+
+ `<center><b>kasir-lite</b><br>Struk #${s.id} · ${s.metode.toUpperCase()}<br>`+
+ `${(s.waktu||"").replace("T"," ")}</center><hr>`+
+ s.items.map(i=>`${escAwal(i.nama)}<br>${i.qty} x ${rp(i.harga)}`+
+  `<span class="kanan">${rp(i.qty*i.harga)}</span><br>`).join("")+
+ `<hr>Subtotal<span class="kanan">${rp(s.subtotal)}</span><br>`+
+ (s.diskon?`Diskon<span class="kanan">-${rp(s.diskon)}</span><br>`:"")+
+ (s.pajak?`Pajak<span class="kanan">${rp(s.pajak)}</span><br>`:"")+
+ `<b>Total<span class="kanan">${rp(s.total)}</span></b><br>`+
+ `Dibayar<span class="kanan">${rp(s.dibayar)}</span><br>`+
+ `Kembalian<span class="kanan">${rp(s.kembalian)}</span>`+
+ `<hr><center>Terima kasih!</center></div>`;
  window.print()}
+async function cetakStruk(id){try{
+ const s=(window._struk&&window._struk.id===id)?window._struk
+  :await api("/api/transaksi/"+id);
+ renderStruk(s)}catch(e){alert(e.message)}}
 function renderTabelProduk(){const semua=produk;
  $("tabel-produk").innerHTML="<tr><th>Produk</th><th>SKU</th><th>Harga</th><th>Stok</th><th></th></tr>"+
  semua.map(p=>`<tr><td>${p.nama}<div class="kecil">${p.kategori}</div></td><td>${p.sku||"-"}</td>
@@ -340,6 +606,18 @@ $("simpan-produk").onclick=async()=>{try{await api("/api/produk",{method:"POST",
  barcode:$("p-barcode").value,harga:+$("p-harga").value,stok:+$("p-stok").value,
  stok_min:+$("p-min").value||5,kategori:$("p-kat").value||"Umum"})});
  $("p-id").value="";$("p-nama").value="";muatProduk()}catch(e){alert(e.message)}};
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+$("csv-file").addEventListener("change",async e=>{const f=e.target.files[0];
+ if(f)$("csv-teks").value=await f.text()});
+$("import-csv").onclick=async()=>{try{const h=await api("/api/produk/import",
+ {method:"POST",headers:{"Content-Type":"application/json"},
+ body:JSON.stringify({csv:$("csv-teks").value})});
+ $("hasil-import").innerHTML=`<div class="peringatan"><b>${h.masuk} produk masuk</b> `+
+  `(${h.baru} baru, ${h.diperbarui} diperbarui), ${h.dilewati} baris dilewati.`+
+  (h.kesalahan.length?"<br>"+h.kesalahan.map(k=>
+   `Baris ${k.baris??"-"}: ${esc(k.alasan)}`).join("<br>"):"")+"</div>";
+ muatProduk()}catch(e){$("hasil-import").innerHTML=
+  `<div class="peringatan">${esc(e.message)}</div>`}};
 async function muatLaporan(){const l=await api("/api/laporan");
  $("laporan").innerHTML=`<h2>Laporan ${l.tanggal}</h2>
  <div class="total" style="text-align:left">${rp(l.omzet)}</div>
@@ -351,10 +629,11 @@ async function muatLaporan(){const l=await api("/api/laporan");
  (l.stok_menipis.length?`<div class="peringatan"><b>Stok menipis:</b> `+
   l.stok_menipis.map(p=>`${p.nama} (${p.stok})`).join(", ")+"</div>":"")}
 async function muatRiwayat(){const r=await api("/api/riwayat");
- $("tabel-riwayat").innerHTML="<tr><th>#</th><th>Waktu</th><th>Item</th><th>Metode</th><th>Total</th></tr>"+
+ $("tabel-riwayat").innerHTML="<tr><th>#</th><th>Waktu</th><th>Item</th><th>Metode</th><th>Total</th><th></th></tr>"+
  r.map(t=>`<tr><td>${t.id}</td><td>${t.waktu.replace("T"," ")}</td>
- <td>${t.items.map(i=>`${i.nama} x${i.qty}`).join(", ")}</td>
- <td>${t.metode.toUpperCase()}</td><td><b>${rp(t.total)}</b></td></tr>`).join("")}
+ <td>${t.items.map(i=>`${esc(i.nama)} x${i.qty}`).join(", ")}</td>
+ <td>${t.metode.toUpperCase()}</td><td><b>${rp(t.total)}</b></td>
+ <td><button onclick="cetakStruk(${t.id})">Cetak ulang</button></td></tr>`).join("")}
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
  document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("aktif",x===b));
  ["kasir","produk","laporan","riwayat"].forEach(t=>$("tab-"+t).hidden=t!==b.dataset.tab);
@@ -383,7 +662,28 @@ def buat_handler(db):
 
         def _body(self):
             n = int(self.headers.get("Content-Length", 0))
+            if n > 5_000_000:
+                raise ValueError("Isi permintaan terlalu besar (maks 5 MB)")
             return json.loads(self.rfile.read(n) or b"{}")
+
+        def _body_csv(self):
+            """CSV dari JSON {"csv": "..."} atau body mentah text/csv."""
+            if "json" in self.headers.get("Content-Type", ""):
+                return self._body().get("csv", "")
+            n = int(self.headers.get("Content-Length", 0))
+            if n > 5_000_000:
+                raise ValueError("File CSV terlalu besar (maks 5 MB)")
+            return self.rfile.read(n).decode("utf-8-sig")
+
+        def _csv(self, teks, nama_file):
+            body = ("\ufeff" + teks).encode("utf-8")  # BOM: Excel baca UTF-8
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="{nama_file}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_GET(self):
             u = urlparse(self.path)
@@ -402,6 +702,23 @@ def buat_handler(db):
                     self._json(db.riwayat())
                 elif u.path == "/api/laporan":
                     self._json(db.laporan_harian())
+                elif u.path.startswith("/api/transaksi/"):
+                    d = db.transaksi_detail(u.path.rsplit("/", 1)[1])
+                    if d is None:
+                        self._json({"error": "transaksi tidak ditemukan"}, 404)
+                    else:
+                        self._json(d)
+                elif u.path == "/api/export/produk.csv":
+                    self._csv(export_produk_csv(db.produk_list()),
+                              "produk-kasir-lite.csv")
+                elif u.path == "/api/export/riwayat.csv":
+                    self._csv(export_riwayat_csv(db.riwayat(limit=100000)),
+                              "riwayat-transaksi.csv")
+                elif u.path == "/api/export/laporan.csv":
+                    tanggal = parse_qs(u.query).get("tanggal", [None])[0]
+                    lap = db.laporan_harian(tanggal)
+                    self._csv(export_laporan_csv(lap),
+                              f"laporan-{lap['tanggal']}.csv")
                 else:
                     self._json({"error": "tidak ditemukan"}, 404)
             except Exception as e:
@@ -409,6 +726,9 @@ def buat_handler(db):
 
         def do_POST(self):
             try:
+                if self.path == "/api/produk/import":
+                    self._json(db.import_produk_csv(self._body_csv()))
+                    return
                 d = self._body()
                 if self.path == "/api/checkout":
                     self._json(db.checkout(d["items"], d["metode"],

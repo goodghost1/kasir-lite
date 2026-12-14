@@ -4,7 +4,9 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from kasir import DB, hitung_total, hitung_kembalian, rupiah
+from kasir import (DB, export_laporan_csv, export_produk_csv,
+                   export_riwayat_csv, hitung_total, hitung_kembalian,
+                   parse_csv_produk, parse_harga, rupiah)
 
 
 class TestLogika(unittest.TestCase):
@@ -100,6 +102,149 @@ class TestDB(unittest.TestCase):
         r = self.db.riwayat()
         self.assertEqual(len(r), 1)
         self.assertEqual(r[0]["items"][0]["nama"], "Kopi Sachet")
+
+
+class TestImportCSV(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        os.unlink(self.tmp.name)
+        self.db = DB(self.tmp.name)
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+
+    def test_parse_harga_format_warung(self):
+        self.assertEqual(parse_harga("15000"), 15000)
+        self.assertEqual(parse_harga("15.000"), 15000)
+        self.assertEqual(parse_harga("Rp15.000"), 15000)
+        self.assertEqual(parse_harga("Rp 1.500.000"), 1500000)
+        self.assertEqual(parse_harga("15.000,00"), 15000)
+        for jelek in ("", "abc", "-5000", "15.00.0"):
+            with self.assertRaises(ValueError):
+                parse_harga(jelek)
+
+    def test_parse_header_inggris_titik_koma(self):
+        valid, salah = parse_csv_produk(
+            "name;sku;price;stock\nPermen Karet;PRM-9;Rp1.500;30\n")
+        self.assertEqual(salah, [])
+        self.assertEqual(valid[0]["nama"], "Permen Karet")
+        self.assertEqual(valid[0]["harga"], 1500)
+        self.assertEqual(valid[0]["stok"], 30)
+
+    def test_header_wajib_hilang_ditolak(self):
+        with self.assertRaises(ValueError):
+            parse_csv_produk("sku,stok\nABC,3\n")
+        with self.assertRaises(ValueError):
+            parse_csv_produk("")
+
+    def test_import_baru(self):
+        h = self.db.import_produk_csv(
+            "nama,sku,barcode,harga,stok,kategori\n"
+            "Minyak Goreng 1L,MYK-001,8992005,18.500,12,Sembako\n")
+        self.assertEqual((h["masuk"], h["baru"], h["dilewati"]), (1, 1, 0))
+        p = self.db.produk_list("minyak")[0]
+        self.assertEqual((p["harga"], p["stok"], p["kategori"]),
+                         (18500, 12, "Sembako"))
+
+    def test_duplikat_sku_update_bukan_dobel(self):
+        # KOP-001 sudah ada di data demo (harga 2000, stok 48).
+        sebelum = len(self.db.produk_list())
+        h = self.db.import_produk_csv(
+            "nama;sku;harga;stok\nKopi Sachet;KOP-001;Rp2.500;100\n")
+        self.assertEqual((h["baru"], h["diperbarui"]), (0, 1))
+        self.assertEqual(len(self.db.produk_list()), sebelum)
+        kopi = self.db.produk_list("kopi sachet")[0]
+        self.assertEqual((kopi["harga"], kopi["stok"]), (2500, 100))
+        # Kolom kategori tidak ada di CSV: kategori lama tidak tertimpa.
+        self.assertEqual(kopi["kategori"], "Minuman")
+
+    def test_duplikat_barcode_dan_dalam_file(self):
+        h = self.db.import_produk_csv(
+            "nama,barcode,harga,stok\n"
+            "Teh Botol 450ml,8991002,7000,10\n"   # barcode demo -> update
+            "Produk Baru,111,1000,1\n"
+            "Produk Baru,111,1500,5\n")           # duplikat di file sama
+        self.assertEqual((h["baru"], h["diperbarui"]), (1, 2))
+        self.assertEqual(self.db.produk_list("teh botol")[0]["harga"], 7000)
+        baru = self.db.produk_list("produk baru")
+        self.assertEqual(len(baru), 1)
+        self.assertEqual((baru[0]["harga"], baru[0]["stok"]), (1500, 5))
+
+    def test_baris_invalid_dilewati_dengan_laporan(self):
+        h = self.db.import_produk_csv(
+            "nama,harga,stok\n"
+            "Bagus,1000,3\n"
+            ",2000,3\n"          # nama kosong
+            "Harga Aneh,abc,3\n"  # harga tidak valid
+            "Stok Minus,1000,-2\n")
+        self.assertEqual((h["masuk"], h["dilewati"]), (1, 3))
+        self.assertEqual([k["baris"] for k in h["kesalahan"]], [3, 4, 5])
+        self.assertIn("nama kosong", h["kesalahan"][0]["alasan"])
+        self.assertEqual(len(self.db.produk_list("bagus")), 1)
+
+
+class TestExportCSV(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        os.unlink(self.tmp.name)
+        self.db = DB(self.tmp.name)
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+
+    def test_export_produk_round_trip_import(self):
+        teks = export_produk_csv(self.db.produk_list())
+        self.assertTrue(teks.startswith("nama,sku,barcode,harga,stok"))
+        # Export lalu import ke database kosong: katalog kembali utuh.
+        tmp2 = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp2.close()
+        os.unlink(tmp2.name)
+        try:
+            db2 = DB(tmp2.name)
+            for p in db2.produk_list():
+                db2.produk_hapus(p["id"])
+            h = db2.import_produk_csv(teks)
+            self.assertEqual(h["dilewati"], 0)
+            self.assertEqual(len(db2.produk_list()),
+                             len(self.db.produk_list()))
+            kopi = db2.produk_list("kopi sachet")[0]
+            self.assertEqual((kopi["harga"], kopi["stok"], kopi["sku"]),
+                             (2000, 48, "KOP-001"))
+        finally:
+            os.unlink(tmp2.name)
+
+    def test_export_riwayat_satu_baris_per_item(self):
+        kopi = self.db.produk_list("kopi")[0]
+        mie = self.db.produk_list("mie instan")[0]
+        self.db.checkout([{"produk_id": kopi["id"], "qty": 2},
+                          {"produk_id": mie["id"], "qty": 1}],
+                         "tunai", dibayar=20000)
+        baris = export_riwayat_csv(self.db.riwayat()).strip().splitlines()
+        self.assertEqual(len(baris), 3)  # header + 2 item
+        self.assertIn("transaksi_id,waktu,metode,produk", baris[0])
+        self.assertIn("Kopi Sachet,2000,2,4000", baris[1])
+        self.assertIn(",7500,20000,12500", baris[1])  # total,dibayar,kembalian
+
+    def test_export_laporan(self):
+        kopi = self.db.produk_list("kopi")[0]
+        self.db.checkout([{"produk_id": kopi["id"], "qty": 3}], "qris", 0)
+        teks = export_laporan_csv(self.db.laporan_harian())
+        self.assertIn("ringkasan,omzet,6000", teks)
+        self.assertIn("per_metode,qris,6000", teks)
+        self.assertIn("terlaris,Kopi Sachet,3 pcs / 6000", teks)
+        self.assertIn("stok_menipis,Roti Tawar,0", teks)
+
+    def test_transaksi_detail_untuk_cetak_ulang(self):
+        kopi = self.db.produk_list("kopi")[0]
+        r = self.db.checkout([{"produk_id": kopi["id"], "qty": 1}],
+                             "tunai", dibayar=5000)
+        d = self.db.transaksi_detail(r["id"])
+        self.assertEqual(d["total"], 2000)
+        self.assertEqual(d["kembalian"], 3000)
+        self.assertEqual(d["items"][0]["nama"], "Kopi Sachet")
+        self.assertIsNone(self.db.transaksi_detail(99999))
 
 
 if __name__ == "__main__":
